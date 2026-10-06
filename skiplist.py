@@ -8,6 +8,9 @@ class Node:
         self.forward = [None] * (level + 1)
 
 class SkipList:
+    # IDs do primeiro Pokémon de cada geração: viram "Nós Hub" no nível máximo
+    GENERATION_STARTERS = frozenset({1, 152, 252, 387, 494, 650, 722, 810, 906})
+
     def __init__(self, max_level, p):
         self.max_level = max_level
         self.p = p
@@ -18,9 +21,15 @@ class SkipList:
         n = Node(key, pokemon, lvl)
         return n
 
-    def random_level(self):
+    def determine_level(self, pokemon):
+        # Início de geração: nó hub no topo, para pular direto para a geração certa
+        if pokemon.id in self.GENERATION_STARTERS:
+            return self.max_level
+
+        # Demais Pokémon: sorteio probabilístico limitado a max_level - 1,
+        # criando atalhos dentro da mesma geração
         lvl = 0
-        while random.random() < self.p and lvl < self.max_level:
+        while random.random() < self.p and lvl < self.max_level - 1:
             lvl += 1
         return lvl
 
@@ -36,7 +45,7 @@ class SkipList:
         current = current.forward[0]
 
         if current is None or current.key != key:
-            rlevel = self.random_level()
+            rlevel = self.determine_level(pokemon)
 
             if rlevel > self.level:
                 for i in range(self.level + 1, rlevel + 1):
