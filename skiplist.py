@@ -8,8 +8,16 @@ class Node:
         self.forward = [None] * (level + 1)
 
 class SkipList:
-    # IDs do primeiro Pokémon de cada geração: viram "Nós Hub" no nível máximo
-    GENERATION_STARTERS = frozenset({1, 152, 252, 387, 494, 650, 722, 810, 906})
+    # ===== DIFERENCIAL DO PROJETO: "Nós Hub" por geração =====
+    # IDs do primeiro Pokémon de cada geração (Bulbasaur, Chikorita, Treecko,
+    # Turtwig, Victini, Chespin, Rowlet, Grookey, Sprigatito). Esses nós são
+    # SEMPRE promovidos ao nível máximo (ver determine_level), então a camada
+    # mais alta da skip list só contém esses "marcos" de geração.
+    # Efeito na busca: no topo, em vez de saltos aleatórios, o ponteiro pula
+    # direto de geração em geração (1 -> 152 -> 252 -> 387 ...) e só depois
+    # desce de nível para refinar a busca dentro da geração correta.
+    # Obs.: o CSV usado tem 808 Pokémon (gerações 1 a 7)
+    GENERATION_STARTERS = frozenset({1, 152, 252, 387, 494, 650, 722})
 
     def __init__(self, max_level, p):
         self.max_level = max_level
@@ -22,12 +30,18 @@ class SkipList:
         return n
 
     def determine_level(self, pokemon):
-        # Início de geração: nó hub no topo, para pular direto para a geração certa
+        # [DIFERENCIAL] Início de geração: nó hub vai para o nível máximo
+        # (determinístico, sem sorteio). Como todos os hubs ocupam o topo, os
+        # ponteiros forward[max_level] ligam hub -> hub, formando "saltos" entre
+        # os primeiros Pokémon de cada geração. A busca (search) já aproveita isso
+        # naturalmente: começa no nível mais alto e anda pelos hubs até o último
+        # com chave < alvo, ou seja, a geração que contém o alvo.
         if pokemon.id in self.GENERATION_STARTERS:
             return self.max_level
 
-        # Demais Pokémon: sorteio probabilístico limitado a max_level - 1,
-        # criando atalhos dentro da mesma geração
+        # Demais Pokémon: sorteio probabilístico (cara/coroa com prob. p) limitado
+        # a max_level - 1. O teto garante que só os hubs alcancem o nível máximo;
+        # os níveis intermediários criam atalhos dentro da mesma geração.
         lvl = 0
         while random.random() < self.p and lvl < self.max_level - 1:
             lvl += 1
@@ -47,6 +61,9 @@ class SkipList:
         if current is None or current.key != key:
             rlevel = self.determine_level(pokemon)
 
+            # Como o primeiro hub (ID 1) é inserido logo de início com rlevel =
+            # max_level, self.level já sobe ao topo e a camada de hubs passa a
+            # existir desde o começo (o header liga ao hub 1 nesse nível).
             if rlevel > self.level:
                 for i in range(self.level + 1, rlevel + 1):
                     update[i] = self.header
