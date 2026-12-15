@@ -242,12 +242,21 @@ static void desenhar_estatisticas(Player *p)
 static void desenhar_osd(Player *p)
 {
     const Reproducao *r = &p->repro;
-    char agora[16], total[16], linha[160];
+    char agora[16], total[16], linha[256];
     util_formatar_mmss(repro_segundos(r), agora, sizeof agora);
     util_formatar_mmss((double)r->total / r->fps, total, sizeof total);
-    snprintf(linha, sizeof linha, "%s / %s   QUADRO %ld/%ld%s",
+    char ab[64] = "";
+    if (repro_ab_ativo(r))
+        snprintf(ab, sizeof ab, "   A-B %ld-%ld", r->seq.lo + 1, r->seq.hi + 1);
+    else if (r->marca_a >= 0)
+        snprintf(ab, sizeof ab, "   A EM %ld (FALTA B)", r->marca_a + 1);
+    else if (r->marca_b >= 0)
+        snprintf(ab, sizeof ab, "   B EM %ld (FALTA A)", r->marca_b + 1);
+    snprintf(linha, sizeof linha, "%s / %s   QUADRO %ld/%ld   %s %gX%s%s%s",
              agora, total, r->quadro_atual + 1, r->total,
-             r->pausado ? "   [PAUSADO]" : "");
+             r->direcao > 0 ? ">>" : "<<", repro_velocidade(r),
+             r->loop ? "   LOOP" : "", ab,
+             r->no_fim ? "   [FIM]" : r->pausado ? "   [PAUSADO]" : "");
 
     SDL_Rect barra = hud_area_barra(VIDEO_LARGURA, VIDEO_ALTURA);
     int escala = 5;
@@ -258,7 +267,7 @@ static void desenhar_osd(Player *p)
     hud_texto(p->renderer, barra.x, y, escala, linha);
 
     leitor_quadros_em_cache(p->leitor, p->em_cache, r->total);
-    HudBarra b = {r->total, r->quadro_atual, -1, -1, p->em_cache};
+    HudBarra b = {r->total, r->quadro_atual, r->marca_a, r->marca_b, p->em_cache};
     hud_desenhar_barra(p->renderer, &b, barra);
 }
 
@@ -290,8 +299,9 @@ static void atualizar_titulo(Player *p)
     util_formatar_mmss(repro_segundos(r), agora, sizeof agora);
     util_formatar_mmss((double)r->total / r->fps, total, sizeof total);
     snprintf(titulo, sizeof titulo,
-             "Player B+ | quadro %ld/%ld | %s / %s | %.1f fps | descartados %" PRIu64 " | %s%s",
-             r->quadro_atual + 1, r->total, agora, total, p->fps_medido, r->descartados,
+             "Player B+ | quadro %ld/%ld | %s / %s | %gx %s | %.1f fps | descartados %" PRIu64 " | %s%s",
+             r->quadro_atual + 1, r->total, agora, total, repro_velocidade(r),
+             r->direcao > 0 ? ">>" : "<<", p->fps_medido, r->descartados,
              p->o->busca == FONTE_BUSCA_CACHE ? "busca c/ cache" : "busca original",
              r->pausado ? " | PAUSADO" : "");
     SDL_SetWindowTitle(p->janela, titulo);
@@ -486,6 +496,16 @@ static bool tratar_evento(Player *p, const SDL_Event *ev, bool *redesenhar)
         case SDLK_HOME:   repro_ir_para(r, 0, agora); break;
         case SDLK_END:    repro_ir_para(r, r->total - 1, agora); break;
         case SDLK_o:      p->osd = !p->osd; break;
+        case SDLK_r:      repro_inverter(r, agora); break;
+        case SDLK_EQUALS:
+        case SDLK_PLUS:
+        case SDLK_KP_PLUS: repro_mudar_velocidade(r, +1, agora); break;
+        case SDLK_MINUS:
+        case SDLK_KP_MINUS: repro_mudar_velocidade(r, -1, agora); break;
+        case SDLK_l:      repro_alternar_loop(r, agora); break;
+        case SDLK_a:      repro_marcar_a(r, agora); break;
+        case SDLK_b:      repro_marcar_b(r, agora); break;
+        case SDLK_x:      repro_limpar_ab(r, agora); break;
         case SDLK_F12:    p->capturar_janela = true; break;
         case SDLK_i:
             p->mostrar_estat = !p->mostrar_estat;

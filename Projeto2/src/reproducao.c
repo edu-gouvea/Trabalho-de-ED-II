@@ -27,6 +27,14 @@ int64_t sequencia_ultima_posicao(const Sequencia *s)
 
 /* ---- Reproducao ---- */
 
+const double REPRO_VELOCIDADES[REPRO_N_VELOCIDADES] = {0.25, 0.5, 1.0, 1.5, 2.0, 4.0};
+#define IND_1X 2
+
+bool repro_ab_ativo(const Reproducao *r)
+{
+    return r->marca_a >= 0 && r->marca_b >= 0;
+}
+
 static long limitar(long q, long lo, long hi)
 {
     return q < lo ? lo : q > hi ? hi : q;
@@ -38,11 +46,28 @@ static long limitar(long q, long lo, long hi)
  */
 static void recomecar(Reproducao *r, long quadro)
 {
+    /* Intervalo: o trecho A-B, se houver; senao o video inteiro. */
     r->seq.lo = 0;
     r->seq.hi = r->total - 1;
-    r->seq.loop = true;
-    r->seq.passo = 1;
-    r->taxa = r->fps;
+    if (repro_ab_ativo(r)) {
+        r->seq.lo = r->marca_a < r->marca_b ? r->marca_a : r->marca_b;
+        r->seq.hi = r->marca_a < r->marca_b ? r->marca_b : r->marca_a;
+    }
+    r->seq.loop = r->loop || repro_ab_ativo(r);   /* A-B sempre repete */
+
+    /* Velocidade: para 2x e 4x anda 2 ou 4 quadros por posicao e mantem
+     * 30 posicoes/s, assim as trabalhadoras so montam os quadros que vao
+     * aparecer. Para 0,25x, 0,5x e 1,5x anda 1 quadro e muda o ritmo do
+     * relogio (7,5, 15 ou 45 posicoes/s); a 1,5x o descarte por atraso
+     * cuida do que nao der tempo de mostrar. */
+    double v = REPRO_VELOCIDADES[r->ind_velocidade];
+    int passo = 1;
+    r->taxa = r->fps * v;
+    if (v >= 2.0 && v == floor(v)) {
+        passo = (int)v;
+        r->taxa = r->fps;
+    }
+    r->seq.passo = r->direcao * passo;
     r->seq.inicio = limitar(quadro, r->seq.lo, r->seq.hi);
 
     r->aguardando = true;
@@ -65,6 +90,10 @@ void repro_iniciar(Reproducao *r, long total, double fps)
     r->total = total;
     r->fps = fps;
     r->quadro_atual = 0;
+    r->direcao = +1;
+    r->ind_velocidade = IND_1X;
+    r->loop = true;
+    r->marca_a = r->marca_b = -1;
     recomecar(r, 0);
 }
 
@@ -122,7 +151,10 @@ void repro_alternar_pausa(Reproducao *r, double agora)
 void repro_ir_para(Reproducao *r, long quadro, double agora)
 {
     (void)agora;
-    recomecar(r, limitar(quadro, 0, r->total - 1));
+    quadro = limitar(quadro, 0, r->total - 1);
+    if (repro_ab_ativo(r) && (quadro < r->seq.lo || quadro > r->seq.hi))
+        r->marca_a = r->marca_b = -1;   /* pulou para fora do trecho: desfaz o A-B */
+    recomecar(r, quadro);
 }
 
 void repro_avancar_segundos(Reproducao *r, double segundos, double agora)
@@ -138,6 +170,60 @@ void repro_passo_quadro(Reproducao *r, int delta, double agora)
         r->inicio_pausa = agora;
     }
     repro_ir_para(r, quadro_referencia(r) + delta, agora);
+}
+
+void repro_inverter(Reproducao *r, double agora)
+{
+    (void)agora;
+    r->direcao = -r->direcao;
+    recomecar(r, quadro_referencia(r));
+}
+
+void repro_mudar_velocidade(Reproducao *r, int delta, double agora)
+{
+    (void)agora;
+    int i = r->ind_velocidade + delta;
+    if (i < 0 || i >= REPRO_N_VELOCIDADES)
+        return;
+    r->ind_velocidade = i;
+    recomecar(r, quadro_referencia(r));
+}
+
+double repro_velocidade(const Reproducao *r)
+{
+    return REPRO_VELOCIDADES[r->ind_velocidade];
+}
+
+void repro_alternar_loop(Reproducao *r, double agora)
+{
+    (void)agora;
+    r->loop = !r->loop;
+    recomecar(r, quadro_referencia(r));
+}
+
+void repro_marcar_a(Reproducao *r, double agora)
+{
+    (void)agora;
+    r->marca_a = quadro_referencia(r);
+    if (repro_ab_ativo(r))
+        recomecar(r, r->marca_a < r->marca_b ? r->marca_a : r->marca_b);
+}
+
+void repro_marcar_b(Reproducao *r, double agora)
+{
+    (void)agora;
+    r->marca_b = quadro_referencia(r);
+    if (repro_ab_ativo(r))
+        recomecar(r, r->marca_a < r->marca_b ? r->marca_a : r->marca_b);
+}
+
+void repro_limpar_ab(Reproducao *r, double agora)
+{
+    (void)agora;
+    bool estava = repro_ab_ativo(r);
+    r->marca_a = r->marca_b = -1;
+    if (estava)
+        recomecar(r, quadro_referencia(r));
 }
 
 double repro_segundos(const Reproducao *r)
