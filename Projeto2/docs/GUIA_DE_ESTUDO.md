@@ -1,8 +1,7 @@
 # Guia de Estudo — Recuperação de Vídeo em Árvore B+
 
 > Material interno do trio para entender, apresentar e modificar o projeto.
-> Este guia é atualizado a cada fase. **Estado atual: Fase 2 concluída** (recuperação e player lendo da árvore).
-> Seções marcadas como *(a escrever)* serão preenchidas nas fases seguintes.
+> **Estado atual: as três fases estão concluídas** (recuperação, player lendo da árvore e funcionalidades extras com tabela de dispersão).
 
 ---
 
@@ -10,7 +9,7 @@
 
 O professor nos entregou um arquivo binário de 7,58 GB, o `arquivo.dat`, que não é um vídeo comum: é uma árvore B+ inteira gravada em disco, nó após nó, e as folhas dessa árvore guardam, em pedaços de 1024 bytes, os bytes de um vídeo bruto (sem compressão) em 4K. Junto com ele vieram o código em C que gerou a árvore, um player SDL simples que toca arquivos `.yuv` e um vídeo de exemplo. O trabalho é, em ordem crescente de nota, tirar o vídeo de dentro da árvore (6,0), tocá-lo lendo direto da árvore (8,0) e enriquecer o player com funcionalidades extras e tabela de dispersão (10,0).
 
-A ideia central que amarra todas as fases é que o vídeo é só um fluxo de bytes. A árvore não sabe o que é um quadro: ela só sabe que a chave 0 tem os primeiros 1024 bytes, a chave 1 os 1024 seguintes, e assim por diante. Quem dá significado aos bytes somos nós, com uma conta simples que transforma "quero o quadro *n*" em "preciso das chaves de *a* até *b*" (seção 5). A Fase 1 percorre as chaves de 0 em diante e grava os bytes num arquivo; a Fase 2 faz a mesma coisa, mas só para as chaves do quadro que vai aparecer na tela agora.
+A ideia central que amarra todas as fases é que o vídeo é só um fluxo de bytes. A árvore não sabe o que é um quadro: ela só sabe que a chave 0 tem os primeiros 1024 bytes, a chave 1 os 1024 seguintes, e assim por diante. Quem dá significado aos bytes somos nós, com uma conta simples que transforma "quero o quadro *n*" em "preciso das chaves de *a* até *b*" (seção 5). A Fase 1 percorre as chaves de 0 em diante e grava os bytes num arquivo; a Fase 2 faz a mesma coisa, mas só para as chaves do quadro que vai aparecer na tela agora; a Fase 3 escolhe *quais* quadros pedir (para trás, mais rápido, num trecho em loop), guarda os já montados numa tabela de dispersão e transforma os bytes antes de exibir (filtros, BMP, exportação).
 
 O fluxo de dados, do disco até o pixel, é este:
 
@@ -38,7 +37,7 @@ Em ASCII, para quem estiver lendo no terminal:
                          └── cache_hash.c (cache LRU de nós)
 ```
 
-O código fica organizado em camadas. Só `src/bplus/bmais.c` conhece o formato do arquivo; `src/video.h` concentra as constantes do vídeo e a matemática do mapeamento; `src/util.c` guarda o pouco que depende de sistema operacional (relógio, criação de pasta); `src/cache_hash.c` é a tabela de dispersão com LRU, usada como cache de nós dentro da árvore; `src/fonte_video.c` transforma "quadro *n*" em buscas na árvore; `src/leitor.c` roda essas leituras em threads paralelas; e cada programa (`recuperar.c`, `player.c`, `medir.c`) é construído em cima dessas peças.
+O código fica organizado em camadas. Só `src/bplus/bmais.c` conhece o formato do arquivo; `src/video.h` concentra as constantes do vídeo e a matemática do mapeamento; `src/util.c` guarda o pouco que depende de sistema operacional (relógio, criação de pasta); `src/cache_hash.c` é a tabela de dispersão com LRU, usada como cache de nós dentro da árvore; `src/fonte_video.c` transforma "quadro *n*" em buscas na árvore; `src/leitor.c` roda essas leituras em threads paralelas e mantém o cache de quadros; `src/reproducao.c` decide qual quadro mostrar e quando; `src/filtros.c` e `src/imagem.c` processam e gravam a imagem; `src/hud.c` desenha o texto e a barra; e cada programa (`recuperar.c`, `player.c`, `medir.c`, `exportar.c`) é construído em cima dessas peças.
 
 ---
 
@@ -270,11 +269,93 @@ Repare que o tempo de montagem **por thread** aumenta com mais threads (50 → 8
 
 O programa `bin/medir` monta quadros pela mesma `fonte_video` do player e compara byte a byte com o vídeo recuperado na Fase 1. Os **300 quadros** lidos pela busca com cache são idênticos. Também testamos com um cache minúsculo, de 1 MB, que força centenas de expulsões LRU, e com a busca original, ambos sem diferenças. O player e o `medir` foram rodados com AddressSanitizer e UndefinedBehaviorSanitizer (`make debug`), sem erros nem vazamentos de memória.
 
-## 8. Funcionalidades extras (Fase 3) *(a escrever)*
+## 8. Funcionalidades extras (Fase 3)
+
+A Fase 3 pede "outras funcionalidades além da básica de reproduzir o arquivo" e cita como exemplos retroceder, outra taxa de quadros, exibir inversamente e filtros. Fizemos todas essas, mais um cache de quadros com tabela de dispersão, captura de quadro em BMP e um segundo programa, o `exportar`. Em todas elas **a árvore continua sendo a única origem dos bytes**: nenhuma funcionalidade lê o `.yuv` recuperado.
+
+### A peça central: a `Sequencia`
+
+Antes de qualquer tecla nova, mudamos uma ideia da Fase 2. Lá, a posição *s* do relógio virava o quadro `s mod 300`. Para retroceder, inverter, mudar a velocidade e repetir um trecho, generalizamos isso numa **`Sequencia`** (`src/reproducao.h`): a posição 0, 1, 2, … corresponde aos quadros `inicio`, `inicio + passo`, `inicio + 2·passo`, … dentro de um intervalo `[lo, hi]`, voltando ao outro extremo se `loop` estiver ligado. A conta é O(1):
+
+```
+rel    = (inicio − lo) + pos × passo
+quadro = lo + (rel mod n)         com n = hi − lo + 1   (com loop; o mod é ajustado para nunca dar negativo)
+```
+
+Com isso, **todo controle vira "começar uma Sequencia nova"** (função `recomecar` em `src/reproducao.c`): pular para um ponto é uma sequência que começa ali; inverter é `passo = −1`; 2× é `passo = 2`; o trecho A‑B é `[lo, hi] = [A, B]` com loop. O leitor (as threads) recebe a sequência nova e começa a montar a partir da posição 0; o relógio recomeça quando o primeiro quadro dela aparece. A temporização e o descarte da Fase 2 continuam valendo sem mudança nenhuma, porque continuam falando em "posições".
+
+Essa lógica fica num módulo **sem SDL e sem threads**, o que permite testá-la isoladamente (`tests/testes.c`).
+
+### Controles de reprodução
+
+- **Pausa, pulos e quadro a quadro.** Espaço pausa; ← e → pulam 5 s; `,` e `.` andam um quadro (pausando); Home e End vão ao início e ao fim; clicar ou arrastar na barra pula para o ponto. Um detalhe: se um pulo ainda está pendente (o quadro novo ainda não chegou), o próximo pulo parte do *destino* do anterior, e não do quadro que ainda está na tela. Assim, três `.` seguidos andam três quadros, mesmo que o disco esteja lento (`quadro_referencia`).
+- **Reprodução invertida (R).** `passo = −1`. Para as threads não há diferença: elas só montam "o quadro da posição *s*".
+- **Velocidade (− e +): 0,25×, 0,5×, 1×, 1,5×, 2×, 4×.** Há duas formas de acelerar, e usamos as duas. Em 2× e 4× o passo vira 2 ou 4 e o relógio continua a 30 posições/s: as threads **só montam os quadros que vão aparecer**, então 4× não custa mais disco que 1×. Em 0,25×, 0,5× e 1,5× o passo é 1 e muda o ritmo do relógio (7,5, 15 ou 45 posições/s); a 1,5× o disco não acompanha 45 quadros/s e o descarte da Fase 2 cuida do excesso.
+- **Loop (L) e trecho A‑B (A, B, X).** Sem loop, o vídeo para no fim ("[FIM]" na tela) e Espaço recomeça. A e B marcam o trecho no quadro atual (em qualquer ordem); o trecho sempre repete e aparece destacado na barra. Pular para fora do trecho o desfaz.
+
+### Cache de quadros: a segunda tabela de dispersão
+
+Na Fase 2, a tabela de dispersão (seção 9) já era o cache de **nós** da árvore. Mas ele não ajuda a retroceder: na reprodução para frente cada folha só serve para um quadro e é logo expulsa, então voltar 1 s significa refazer as 12.150 buscas e reler ~12,6 MB do disco por quadro. Por isso criamos uma segunda instância da **mesma** `cache_hash.c`, agora com **chave = número do quadro** e **valor = o quadro inteiro** (12.441.600 bytes).
+
+Como funciona (`src/leitor.c`):
+
+1. Antes de montar o quadro *q* pela árvore, a trabalhadora consulta o cache. Se achar, copia os 12 MB (~3 a 4 ms). Se não, faz as buscas (~40 a 190 ms, conforme o disco) e guarda uma cópia.
+2. O cache é **compartilhado** pelas três trabalhadoras e protegido por um mutex próprio, separado do mutex da fila, para que uma cópia de 12 MB não trave quem só quer reservar a próxima posição. A cópia de saída é feita com a trava, porque sem ela outra thread poderia expulsar e reaproveitar o buffer no meio da cópia. Já a cópia de entrada (para um buffer novo, que ainda é só desta thread) é feita sem trava, e só a inserção na hash é protegida.
+3. A política é **LRU**, com o mesmo argumento da seção 9: o que acabou de passar na tela é o mais provável de ser pedido de novo (←, `,`, R, trecho A‑B).
+4. Os buffers expulsos não são liberados: vão para uma pequena reserva (*pool*) e são reaproveitados no próximo quadro guardado. Alocar e liberar 12 MB a cada expulsão custaria chamadas ao sistema e cerca de 3.000 faltas de página por quadro.
+5. O tamanho padrão é 373 MB (~30 quadros, 1 s de vídeo) e nunca passa de metade da memória disponível (`MemAvailable` de `/proc/meminfo`), porque nesta máquina a RAM livre é disputada com o cache de páginas que segura as folhas do `arquivo.dat`.
+6. A barra de progresso marca os quadros que estão no cache. Para isso usamos `cache_contem`, uma consulta que **não** mexe na ordem LRU (senão desenhar a barra "usaria" todos os quadros e estragaria a política).
+
+Medido num trecho A‑B de ~1 s repetido em loop, com inversão no meio: **89,9% de acerto**, 4,4 ms por quadro vindo do cache contra 185 ms montando pela árvore (medição com só 2,6 GB de RAM livre, ou seja, folhas quase todas vindo do disco). A tecla **I** mostra ao vivo acertos, faltas, ocupação, colisões, fator de carga e os dois tempos médios.
+
+### Filtros de imagem direto no YUV
+
+Os filtros (`src/filtros.c`) trabalham **nos planos Y, U e V, sem converter para RGB**, aproveitando a separação entre brilho (Y) e cor (U e V) da seção 4:
+
+| Filtro | Tecla | O que faz | Por que funciona |
+|---|---|---|---|
+| Cinza | 1 | `U = V = 128` | 128 é "cor nenhuma"; sobra só o brilho |
+| Negativo | 2 | `255 − x` em Y, U e V | Y, U e V são combinações lineares de R, G e B (com U e V centrados em 128), então inverter YUV dá o mesmo que inverter RGB |
+| Sépia | 3 | mantém Y, fixa `U = 106`, `V = 143` | o brilho original com uma cor única marrom‑amarelada |
+| Bordas | 4 | operador de **Sobel** no plano Y | aproxima a derivada do brilho; onde ele muda bruscamente (contorno) o valor é alto |
+| Desfoque | 5 | média 13×13 no plano Y | média de caixa (*box blur*) |
+| Brilho / contraste | ↑↓ / PgUp PgDn | `Y' = (Y − 128)·c + 128 + b` | só mexe em Y |
+
+Três técnicas valem ser explicadas na apresentação:
+
+- **Sobel.** Duas máscaras 3×3 estimam a variação horizontal (*Gx*) e vertical (*Gy*) do brilho. Usamos `|Gx| + |Gy|` como aproximação barata de `√(Gx² + Gy²)`, saturada em 255.
+- **Desfoque em O(1) por pixel, qualquer que seja o raio.** A média 2D é **separável**: média horizontal seguida de vertical, então 169 somas por pixel viram 13 + 13. E cada passada usa **soma deslizante**: ao andar um pixel, a janela ganha um valor e perde outro. Além disso, as duas passadas são fundidas: em vez de borrar a imagem inteira na horizontal (8 MB num buffer) e reler tudo, guardamos só as 13 linhas da janela vertical num **anel** de ~50 KB, que cabe na cache L2 do processador. A divisão pelo tamanho da janela vira multiplicação por um inverso em ponto fixo (`(soma × ⌊2¹⁶/n⌉) >> 16`). Um teste compara o resultado com a definição direta (a média de todos os vizinhos), pixel a pixel.
+- **Brilho e contraste por tabela (LUT).** Como Y só tem 256 valores possíveis, a fórmula é calculada uma vez para cada valor e cada pixel vira `lut[Y]`: uma consulta em vez de multiplicação, arredondamento e saturação.
+
+Onde os filtros rodam também foi uma decisão. Eles são aplicados **pelas trabalhadoras**, depois de obter o quadro, e não pela thread que desenha. Assim o custo (Sobel ~7 a 10 ms, desfoque até ~24 ms num quadro 4K) é dividido entre as três threads, em paralelo. O **cache guarda sempre o quadro original**, então trocar de filtro com o vídeo pausado é instantâneo: o player só pede o mesmo quadro de novo (`repro_recarregar`), ele vem do cache e o filtro novo é aplicado. O `filtros.o` é compilado com `-O3`, que faz o GCC vetorizar (SIMD) esses laços; o Sobel caiu de ~31 para ~7 a 10 ms.
+
+### Captura em BMP (S e F12)
+
+**S** salva o quadro atual em resolução total (3840×2160), com o filtro ativo e sem o HUD, em `saida/captura_qNNN.bmp`. O BMP é escrito à mão em `src/imagem.c`, sem biblioteca, porque o formato é simples e a conversão YUV→RGB é justamente o que queremos mostrar:
+
+- cabeçalho de 54 bytes (14 do arquivo + 40 de informação), com os inteiros em little‑endian;
+- pixels em ordem **BGR**, 3 bytes cada, e linhas **de baixo para cima**; cada linha é completada até múltiplo de 4 bytes (em 4K não sobra nada: 3840 × 3 = 11.520);
+- conversão **BT.601** em aritmética inteira (coeficientes × 256): `C = Y − 16`, `D = U − 128`, `E = V − 128`, `R = (298C + 409E + 128) >> 8`, `G = (298C − 100D − 208E + 128) >> 8`, `B = (298C + 516D + 128) >> 8`, saturados em 0..255. Cada par (U, V) vale para o quadrado 2×2 de pixels correspondente.
+
+Comparado com a conversão do ffmpeg, o PSNR é de 46 dB: a diferença está só na interpolação da crominância (o ffmpeg suaviza o U/V entre os blocos 2×2; nós repetimos). Um quadro gera um BMP de ~24,9 MB. **F12** salva a janela como está, com o HUD, usando `SDL_RenderReadPixels` e `SDL_SaveBMP`.
+
+### O programa `exportar`
+
+`bin/exportar` é uma "outra aplicação" do conteúdo da árvore: exporta um trecho em `.yuv` (`-q 117:138` ou `-s 2.5:4`) ou um quadro em `.bmp`, opcionalmente filtrado (`-f bordas`). Diferente do `recuperar`, que reconstrói o vídeo inteiro, ele **monta só os quadros pedidos**, com a mesma `fonte_video` do player (12.150 buscas por quadro, com cache de nós). Os quadros são numerados de 1 a 300, como no HUD, para que o trecho A‑B marcado no player possa ser exportado com os mesmos números. Validado: o trecho 117–138 e os últimos 0,5 s exportados são idênticos byte a byte aos mesmos trechos do vídeo recuperado, e o BMP é idêntico à captura feita no player. Ele também se recusa a gravar a saída por cima da própria árvore (`util_mesmo_arquivo`).
+
+### Interface: HUD, ajuda e estatísticas
+
+O texto na tela (`src/hud.c`) usa uma **fonte bitmap 5×7 embutida no código**: cada caractere é escrito no código como 7 linhas de 5 caracteres (`#` = pixel aceso), o que deixa a fonte legível e fácil de conferir, e é desenhado como retângulos pelo próprio SDL. Assim não dependemos de SDL_ttf nem de arquivos de fonte. A tecla **H** mostra a lista de teclas (e a imprime no terminal); **I** mostra as estatísticas dos dois caches; **O** esconde tudo.
+
+Para testes e para gravar o vídeo da entrega, a opção `--roteiro` simula teclas e cliques em instantes fixos, por exemplo `--roteiro "1:A;1.8:B;6:R;8:4;10:5;12:0"`. Foi com ela que medimos os números desta seção.
+
+### Testes unitários
+
+`make testes` roda 90 verificações em `tests/testes.c`, sem `arquivo.dat` e sem janela: a tabela hash (acerto e falta, ordem LRU, expulsão, redimensionamento sem perder entradas), a `Sequencia` e a reprodução (velocidade, inversão, A‑B, fim sem loop), os filtros (desfoque contra a definição direta, Sobel num degrau, saturação de brilho e contraste) e o BMP (cabeçalho, ordem das linhas, preenchimento). Todos passam também com AddressSanitizer e UBSan (`make MODO=debug testes`).
 
 ## 9. Tabela de dispersão
 
-> Estado: implementada (`src/cache_hash.c`) e em uso como **cache de nós** da árvore desde a Fase 2. O **cache de quadros** entra na Fase 3.
+> Uma única implementação (`src/cache_hash.c`) é usada duas vezes: como **cache de nós** da árvore (Fase 2, uma por thread) e como **cache de quadros** (Fase 3, compartilhado, seção 8). O módulo não sabe o que guarda: a chave é um inteiro de 64 bits, o valor é um ponteiro, e quem cria a tabela informa o orçamento em bytes e uma função para liberar o valor expulso.
 
 ### Teoria
 
@@ -292,7 +373,7 @@ O **fator de carga** α = (número de entradas) / (número de baldes) controla o
 
 ### LRU: por que e como em O(1)
 
-O cache tem um orçamento de memória (64 MB por thread no player), e quando enche precisamos escolher quem sai. A política **LRU** (*Least Recently Used*) expulsa o elemento usado há mais tempo, apostando que o passado recente prevê o futuro próximo (localidade temporal). Para a árvore, a aposta é perfeita: os nós internos são usados em **toda** busca, então estão sempre entre os mais recentes e nunca saem; as folhas são usadas 51 vezes seguidas e depois não servem mais (na reprodução para frente), então são as primeiras a sair.
+O cache tem um orçamento de memória (32 MB por thread no cache de nós do player), e quando enche precisamos escolher quem sai. A política **LRU** (*Least Recently Used*) expulsa o elemento usado há mais tempo, apostando que o passado recente prevê o futuro próximo (localidade temporal). Para a árvore, a aposta é perfeita: os nós internos são usados em **toda** busca, então estão sempre entre os mais recentes e nunca saem; as folhas são usadas 51 vezes seguidas e depois não servem mais (na reprodução para frente), então são as primeiras a sair.
 
 Para o LRU custar O(1), cada entrada está em **duas estruturas ao mesmo tempo**: a lista do seu balde (para achar pela chave) e uma **lista duplamente encadeada de uso**, da mais recente (cabeça) à menos recente (cauda). Ao acessar uma entrada, a hash a encontra em O(1); como ela conhece o anterior e o próximo na lista de uso, conseguimos tirá-la do meio e colocá-la na cabeça em O(1). Para expulsar, basta pegar a cauda, também O(1). Sem a lista dupla, achar o menos recente exigiria percorrer tudo (O(n)); sem a hash, achar uma chave na lista exigiria O(n).
 
@@ -310,7 +391,7 @@ Nos 300 quadros, com 256 MB: 14.507.255 acertos e 72.929 faltas (**99,5% de acer
 
 ## 10. Passeio pelo código
 
-Ordem de leitura recomendada (até a Fase 2):
+Ordem de leitura recomendada:
 
 1. `src/video.h`: constantes e a função de mapeamento. É curto e dá o vocabulário do resto.
 2. `src/bplus/bmais.h` e `src/bplus/bmais.c`: comece pelo comentário do topo, depois `posicao`, `ler_no`, `bmais_abrir_leitura`, `bmais_buscar` e `bmais_percorrer_folhas`. No fim do arquivo, compare `bmais_buscar_cache` com `bmais_buscar` lado a lado e leia `obter_no` e `ler_no_compacto`. Inserção e remoção podem ficar para depois.
@@ -320,24 +401,33 @@ Ordem de leitura recomendada (até a Fase 2):
 6. `src/leitor.c`: os estados de um slot (comentário do topo), `trabalhar` (a thread) e `leitor_obter` (o consumidor).
 7. `src/player.c`: `main` (criação do SDL e o laço), `avancar` (relógio e descarte), `espera_ms`, `enviar_textura` e `desenhar`.
 8. `src/medir.c`: a ferramenta de medição, útil para refazer os números deste guia.
-9. `src/util.c`: relógio monotônico, criação de pasta e a proteção `util_mesmo_arquivo`.
+9. `src/util.c`: relógio monotônico, criação de pasta, memória disponível e a proteção `util_mesmo_arquivo`.
+10. `src/reproducao.h` e `src/reproducao.c`: `sequencia_quadro`, `recomecar` (onde todo controle termina) e `repro_quadro_recebido`.
+11. De volta a `src/leitor.c`: `cache_quadros_copiar`, `cache_quadros_guardar` e `devolver_buffer` (o cache de quadros e a reserva de buffers).
+12. `src/filtros.c`: `filtros_aplicar`, `sobel`, `media_linha` e `desfoque`.
+13. `src/imagem.c`: `imagem_yuv_para_rgb` e `imagem_salvar_bmp`.
+14. `src/exportar.c` e `src/hud.c` (a tabela `FONTE` e `hud_desenhar_barra`).
+15. `tests/testes.c`: cada `teste_*` é um bom resumo executável do que o módulo promete.
 
 ## 11. Como compilar, rodar e depurar
 
 No Linux (Ubuntu), as dependências são o gcc e o make (e, a partir da Fase 2, `sudo apt install libsdl2-dev pkgconf`).
 
 ```sh
-make                 # compila bin/recuperar, bin/player e bin/medir
+make                 # compila bin/recuperar, bin/player, bin/medir e bin/exportar
+make testes          # 90 verificações, sem arquivo.dat
 ./bin/recuperar      # usa arquivos/arquivo.dat e arquivos/raizABM.dat por padrão
 ./bin/recuperar -m varredura -o saida/outro.yuv
-./bin/player                       # 3 threads, cache de nós de 64 MB por thread
+./bin/player                       # 3 threads, cache de nós de 32 MB por thread, cache de quadros de 373 MB
 ./bin/player -t 1                  # uma thread só: dá para ver os descartes no título
 ./bin/player --busca-original      # a busca sem cache: ~2 fps
 ./bin/medir -m ambos -q 10 -c saida/video_recuperado.yuv   # tempos e conferência byte a byte
-make debug           # recompila com AddressSanitizer e UBSan
+./bin/exportar -q 117:138 -o saida/trecho.yuv            # trecho lido da árvore
+./bin/exportar -q 150:150 -b saida/q150.bmp -f bordas    # um quadro filtrado
+make debug           # recompila com AddressSanitizer e UBSan (ou: make MODO=debug testes)
 ```
 
-Para depurar o player, `./bin/player --duracao 10` fecha sozinho depois de 10 s e imprime o resumo (quadros exibidos, descartados, tempo de montagem, taxa de acerto do cache). Isso é útil para comparar configurações sem precisar fechar a janela na mão.
+Para depurar o player, `./bin/player --duracao 10` fecha sozinho depois de 10 s e imprime o resumo (quadros exibidos, descartados, tempo de montagem, taxa de acerto do cache). Isso é útil para comparar configurações sem precisar fechar a janela na mão. Com `--roteiro` dá para repetir exatamente a mesma sequência de teclas em cada medição (seção 8).
 
 **Problemas encontrados até aqui e como foram resolvidos:**
 
@@ -345,12 +435,13 @@ Para depurar o player, `./bin/player --duracao 10` fecha sozinho depois de 10 s 
 - *Offsets maiores que 2 GB.* No Windows, `long` tem 32 bits. Resolvido com `fseeko`/`_fseeki64` e `-D_FILE_OFFSET_BITS=64`.
 - *`bmais_buscar` devolve `false` tanto para "não existe" quanto para "erro".* Resolvido distinguindo os dois com `ferror()`.
 - *O vídeo de exemplo tem o mesmo tamanho do recuperado mas hash diferente.* Investigado: é outro vídeo (seção 6).
-- *A máquina de desenvolvimento tem 6,9 GB de RAM e o `.dat` tem 7,6 GB,* então ele não cabe inteiro no cache de páginas. Isso vai pesar no dimensionamento dos caches da Fase 3.
+- *A máquina de desenvolvimento tem 6,9 GB de RAM e o `.dat` tem 7,6 GB,* então ele não cabe inteiro no cache de páginas. Isso pesou no dimensionamento do cache de quadros da Fase 3, que nunca passa de metade da RAM disponível.
+- *`make testes` falhava no link depois de um `make debug`.* Os objetos com ASan ficavam em `build/` e eram reaproveitados num link sem ASan. Resolvido com uma marca do modo de compilação no Makefile (`build/.modo-*`): trocar de modo recompila tudo.
 - *O player com a busca original fazia ~3 fps.* Resolvido com o cache de nós (seção 7, passo 2).
 - *Mesmo com cache, ~25 fps e variação grande entre quadros.* Não dava para usar o `perf` (sem permissão na máquina), então diagnosticamos por experimento: `/usr/bin/time` mostrou pouco tempo de CPU, `strace -c` mostrou o tempo concentrado em `read`, e um micro-teste lendo as mesmas folhas duas vezes mostrou 8 ms (quente) contra ~27 a 58 ms (frio). Conclusão: limite de disco. Resolvido com leitura paralela em 3 threads.
-- *Tamanho do cache de nós.* Testamos 16, 64 e 256 MB e o tempo foi o mesmo na reprodução para frente, porque cada folha só serve para um quadro. Por isso o padrão é modesto (64 MB por thread); o cache de quadros da Fase 3 é que vai aproveitar memória para retroceder e repetir.
+- *Tamanho do cache de nós.* Testamos 16, 64 e 256 MB e o tempo foi o mesmo na reprodução para frente, porque cada folha só serve para um quadro. Por isso o padrão é modesto (32 MB por thread); quem aproveita memória para retroceder e repetir é o cache de quadros da Fase 3.
 
-## 12. Perguntas prováveis do professor *(lista parcial, a ampliar na Fase 3)*
+## 12. Perguntas prováveis do professor
 
 **Por que a recuperação por busca é tão mais lenta que a varredura?** Cada busca lê 4 nós inteiros de 104 KB para devolver 1 KB, e repete isso para cada uma das 3,6 milhões de chaves. A varredura desce uma vez e depois lê cada folha uma só vez, aproveitando as 51 chaves dela. É a vantagem do encadeamento das folhas da B+.
 
@@ -376,8 +467,78 @@ Para depurar o player, `./bin/player --duracao 10` fecha sozinho depois de 10 s 
 
 **Como vocês garantem 30 fps "de verdade"?** O tempo é medido com `SDL_GetPerformanceCounter`, e o quadro exibido é sempre o que corresponde ao relógio, não "o próximo da fila". Se um quadro atrasar, ele é descartado e o contador de descartes aparece no título da janela. Com 3 threads, foram 0 descartes em 20 s.
 
-**O que acontece quando o vídeo acaba?** Na Fase 2 ele recomeça (loop), como o player de exemplo. A sequência de posições continua crescendo e o leitor converte cada posição em quadro módulo 300, de forma que a virada do quadro 299 para o 0 não tem nenhum tratamento especial nem pausa.
+**O que acontece quando o vídeo acaba?** Por padrão ele recomeça (loop), como o player de exemplo. A sequência de posições continua crescendo e cada posição vira um quadro pela aritmética modular da `Sequencia`, de forma que a virada do quadro 299 para o 0 não tem nenhum tratamento especial nem pausa. Com o loop desligado (L), o vídeo para no último quadro e mostra "[FIM]".
 
-## 13. Exercícios de fixação *(a escrever)*
+**Onde exatamente está a tabela de dispersão?** Em `src/cache_hash.c`, usada duas vezes: como cache de nós da árvore (chave = número do nó) e como cache de quadros (chave = número do quadro). Encadeamento separado, dispersão multiplicativa de Fibonacci, redimensionamento quando α > 0,75 e expulsão LRU em O(1) com uma lista duplamente encadeada. A tecla I mostra ao vivo acertos, colisões, fator de carga e maior cadeia.
 
-## 14. Divisão sugerida para a apresentação *(a escrever)*
+**Por que um cache de quadros se já existe o cache de nós?** Porque eles resolvem problemas diferentes. O de nós evita reler os nós internos (que toda busca visita) e as folhas durante as 51 buscas seguidas de cada uma; mas, para frente, cada folha só serve a um quadro. Ao voltar no tempo, as folhas já foram expulsas e o quadro custaria de novo 12.150 buscas e ~12,6 MB de disco. O cache de quadros guarda o resultado final e entrega o quadro em ~4 ms.
+
+**Por que LRU e não FIFO?** No caso do vídeo andando para frente os dois se comportam igual. A diferença aparece no uso real: num trecho A‑B ou ao alternar R, um quadro reaproveitado volta para a cabeça da lista e fica no cache; no FIFO ele seria expulso pela idade de entrada, mesmo estando em uso. Para os nós internos da árvore, o LRU é o que garante que eles nunca saiam.
+
+**Como a reprodução invertida funciona se a árvore só tem chaves crescentes?** A ordem das chaves só importa para a varredura das folhas. Nós acessamos por **busca**, que acha qualquer chave em O(log n) independentemente da anterior. Tocar ao contrário é só pedir os quadros 299, 298, 297, …: o mapeamento quadro → chaves (seção 5) é o mesmo.
+
+**Como 4× não fica mais pesado que 1×?** A 2× e 4× o passo da sequência vira 2 ou 4 e o relógio segue a 30 posições/s, então as threads só montam os quadros que vão aparecer. A 1,5× (45 quadros/s) o disco não acompanha e o descarte por relógio pula o excesso, mantendo o tempo correto.
+
+**Por que filtrar em YUV e não em RGB?** Porque o vídeo já está em YUV, e converter para RGB e voltar custaria duas conversões por pixel em 8,3 milhões de pixels. Em YUV o brilho está separado da cor: tirar a cor é escrever 128 nos planos U e V, e os filtros de forma (Sobel, desfoque) e o brilho/contraste mexem só em Y. A conversão para RGB só acontece onde é inevitável: na GPU, para a tela, e no BMP.
+
+**Qual a complexidade dos filtros?** Todos são O(L × A). O desfoque, que ingenuamente seria O(L × A × r²), fica O(L × A) independentemente do raio, por ser separável e usar somas deslizantes.
+
+**As threads não dão condição de corrida no cache de quadros?** O cache é protegido por um mutex próprio. A cópia de saída acontece com a trava (senão outra thread poderia expulsar e reaproveitar o buffer no meio da cópia); a cópia para um buffer novo, que ainda é exclusivo da thread, acontece sem trava, e só a inserção é protegida. O player e os testes foram rodados com AddressSanitizer e UBSan sem erros.
+
+**O que o `exportar` acrescenta, se já existe o `recuperar`?** O `recuperar` reconstrói o arquivo inteiro (Fase 1). O `exportar` usa a árvore como índice: monta só os quadros pedidos, por busca, com filtro opcional, e grava em `.yuv` ou `.bmp`. É o tipo de acesso aleatório que justifica guardar o vídeo numa B+.
+
+## 13. Exercícios de fixação
+
+Tente responder antes de abrir a resposta.
+
+<details><summary>1. Quais chaves formam o plano U do quadro 42?</summary>
+
+O quadro 42 começa na chave 12.150 × 42 = 510.300. O plano U são as chaves relativas 8.100 a 10.124, então as absolutas são **518.400 a 520.424**.
+</details>
+
+<details><summary>2. Se a árvore tivesse folhas cheias (100 itens em vez de 51), quantas folhas o player leria do disco por quadro?</summary>
+
+12.150 / 100 = 121,5, ou seja, 122 ou 123 folhas (dependendo do alinhamento), contra ~240 hoje. A leitura de disco por quadro cairia quase à metade, mas cada folha lida continuaria com ~103 KB.
+</details>
+
+<details><summary>3. Numa tabela com 4.096 baldes e α limite 0,75, em que inserção acontece o primeiro redimensionamento? E se as chaves forem 0, 4.096, 8.192, … com h(k) = k mod 4096?</summary>
+
+Na inserção que leva a mais de 0,75 × 4.096 = 3.072 entradas, a 3.073ª. Com `k mod 4096`, todas essas chaves cairiam no balde 0: uma lista de milhares de elementos e busca O(n). É o motivo da dispersão de Fibonacci, que usa os bits altos do produto.
+</details>
+
+<details><summary>4. O cache de quadros tem 30 quadros. O usuário marca um trecho A‑B de 2 s e deixa em loop. Qual a taxa de acerto esperada? E com um trecho de 0,5 s?</summary>
+
+Com 2 s (60 quadros), o LRU acerta **0%**: quando um quadro é pedido de novo, os 59 pedidos desde então já o expulsaram. É o pior caso clássico do LRU (laço maior que o cache). Com 0,5 s (15 quadros), depois da primeira volta acerta ~100%. Por isso o tamanho do cache aparece como opção (`--cache-quadros-mb`).
+</details>
+
+<details><summary>5. Por que `sequencia_quadro` faz `((rel % n) + n) % n` e não só `rel % n`?</summary>
+
+Em C, o resto da divisão de um número negativo é negativo (−1 % 300 = −1). Na reprodução invertida `rel` fica negativo ao passar do quadro 0, e a fórmula corrigida dá 299, que é o quadro certo.
+</details>
+
+<details><summary>6. Aplique o contraste c = 2 e o brilho b = +10 a um pixel com Y = 100. E a Y = 200?</summary>
+
+Y' = (100 − 128) × 2 + 128 + 10 = **82**. Para 200: (72 × 2) + 138 = 282, saturado em **255**.
+</details>
+
+<details><summary>7. Quanto o desfoque 13×13 economiza em somas por pixel em relação à versão ingênua?</summary>
+
+A ingênua faz 169 somas por pixel. A separável faz 13 + 13 = 26. Com a soma deslizante, cada passada faz 1 soma e 1 subtração por pixel, ou seja, ~4 operações no total, e esse número não muda com o raio.
+</details>
+
+<details><summary>8. Qual o tamanho exato do BMP de um quadro 4K?</summary>
+
+54 bytes de cabeçalho + 3840 × 3 × 2160 = 24.883.200 bytes de pixels (sem preenchimento, porque 11.520 é múltiplo de 4), total **24.883.254 bytes**.
+</details>
+
+## 14. Divisão sugerida para a apresentação
+
+Uma divisão em três partes de tamanho parecido, seguindo o caminho dos bytes:
+
+| Quem | Tema | Seções do guia | O que mostrar |
+|---|---|---|---|
+| Pessoa 1 | A árvore e a recuperação | 2, 3, 4, 5, 6 | o formato do `arquivo.dat`, a altura 4, o mapeamento quadro → chaves, busca × varredura e as quatro evidências de que o vídeo está certo |
+| Pessoa 2 | O player | 7, e da seção 8 a `Sequencia` e os controles | o relógio e o descarte, o diagnóstico de desempenho (3 → 30 fps), as threads, e ao vivo: pausa, ←/→, R, velocidades, trecho A‑B |
+| Pessoa 3 | Tabela de dispersão e processamento de imagem | 9, e da seção 8 o cache de quadros, filtros, BMP e `exportar` | encadeamento, Fibonacci, LRU em O(1), o painel I (acertos, colisões, α), os filtros ao vivo e um `exportar` |
+
+Roteiro de demonstração (que também serve para gravar o vídeo da entrega): abrir o player e mostrar o título com 30 fps; H para a ajuda; pular com a barra; marcar A e B num trecho curto e abrir o painel I para ver a taxa de acerto subir; R e `+` no trecho; passar pelos filtros 1 a 5 com o vídeo pausado (instantâneo, pelo cache); S para salvar o quadro; e terminar com `./bin/player --busca-original` por alguns segundos, para mostrar o ganho do cache de nós. Para uma gravação reprodutível, `--roteiro` faz essa sequência sozinho.
