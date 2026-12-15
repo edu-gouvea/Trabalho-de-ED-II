@@ -39,13 +39,14 @@ OBJ_FONTE = $(BUILD)/fonte_video.o $(BUILD)/cache_hash.o $(OBJ_BPLUS) $(OBJ_UTIL
 OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o $(BUILD)/reproducao.o \
              $(BUILD)/filtros.o $(BUILD)/imagem.o $(OBJ_FONTE)
 
-.PHONY: all recuperar player medir debug clean
+.PHONY: all recuperar player medir exportar debug clean
 
-all: recuperar player medir
+all: recuperar player medir exportar
 
 recuperar: $(BIN)/recuperar
 player: $(BIN)/player
 medir: $(BIN)/medir
+exportar: $(BIN)/exportar
 
 # bmais.o depende de cache_hash.o (busca com cache), entao todo programa que
 # usa a arvore tambem liga cache_hash.o.
@@ -54,6 +55,9 @@ $(BIN)/recuperar: $(BUILD)/recuperar.o $(OBJ_BPLUS) $(BUILD)/cache_hash.o $(OBJ_
 
 $(BIN)/medir: $(BUILD)/medir.o $(OBJ_FONTE) | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(BIN)/exportar: $(BUILD)/exportar.o $(BUILD)/filtros.o $(BUILD)/imagem.o $(OBJ_FONTE) | $(BIN)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lm
 
 $(BIN)/player: $(OBJ_PLAYER) | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(SDL_LIBS) -lm
