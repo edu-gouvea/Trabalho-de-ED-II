@@ -72,6 +72,7 @@ typedef struct {
 
     bool capturar_janela;     /* F12: salvar a proxima imagem desenhada */
     bool mostrar_estat;       /* I: painel de estatisticas */
+    bool mostrar_ajuda;       /* H: lista de teclas */
     AjusteImagem ajuste;      /* filtro, brilho e contraste escolhidos */
     uint8_t *em_cache;        /* [total]: quadros no cache de quadros (para a barra) */
     AcaoRoteiro roteiro[MAX_ROTEIRO];
@@ -291,6 +292,50 @@ static void desenhar_osd(Player *p)
 
 static void salvar_janela(Player *p);
 
+/* Lista de teclas: a mesma tabela alimenta o painel (H) e o terminal. */
+static const char *const AJUDA[] = {
+    "TECLAS  (H FECHA)",
+    "ESPACO         PAUSA / CONTINUA",
+    "<- / ->        VOLTA / AVANCA 5 S",
+    ",  /  .        QUADRO ANTERIOR / PROXIMO (PAUSA)",
+    "HOME / END     INICIO / FIM",
+    "CLIQUE/ARRASTE NA BARRA: PULA PARA O PONTO",
+    "R              INVERTE A DIRECAO",
+    "-  /  +        VELOCIDADE 0.25X A 4X",
+    "L              LOOP LIGA/DESLIGA",
+    "A / B / X      MARCA INICIO / FIM DO TRECHO, LIMPA",
+    "1 A 5          CINZA, NEGATIVO, SEPIA, BORDAS, DESFOQUE",
+    "CIMA / BAIXO   BRILHO",
+    "PGUP / PGDN    CONTRASTE",
+    "0              SEM FILTRO E SEM AJUSTES",
+    "S              SALVA O QUADRO EM BMP (4K)",
+    "F12            SALVA A JANELA (COM HUD)",
+    "I              ESTATISTICAS (CACHE, TEMPOS)",
+    "O              MOSTRA/ESCONDE A BARRA",
+    "ESC / Q        SAIR",
+};
+#define N_AJUDA ((int)(sizeof AJUDA / sizeof AJUDA[0]))
+
+static void imprimir_ajuda(void)
+{
+    printf("\n");
+    for (int i = 0; i < N_AJUDA; i++)
+        printf("  %s\n", AJUDA[i]);
+    printf("\n");
+    fflush(stdout);
+}
+
+static void desenhar_ajuda(Player *p)
+{
+    /* Canto superior direito, para nao cobrir o painel de estatisticas. */
+    int escala = 5, larg = 0;
+    for (int i = 0; i < N_AJUDA; i++) {
+        int w = hud_largura_texto(AJUDA[i], escala);
+        larg = w > larg ? w : larg;
+    }
+    hud_caixa_texto(p->renderer, VIDEO_LARGURA - larg - 100, 60, escala, AJUDA, N_AJUDA);
+}
+
 static void desenhar(Player *p)
 {
     SDL_SetRenderDrawColor(p->renderer, 0, 0, 0, 255);
@@ -303,6 +348,8 @@ static void desenhar(Player *p)
         desenhar_osd(p);
     if (p->mostrar_estat)
         desenhar_estatisticas(p);
+    if (p->mostrar_ajuda)
+        desenhar_ajuda(p);
     if (p->capturar_janela) {
         salvar_janela(p);
         p->capturar_janela = false;
@@ -583,6 +630,11 @@ static bool tratar_evento(Player *p, const SDL_Event *ev, bool *redesenhar)
             mudar_filtro(p, ev->key.keysym.sym, agora);
             break;
         case SDLK_F12:    p->capturar_janela = true; break;
+        case SDLK_h:
+            p->mostrar_ajuda = !p->mostrar_ajuda;
+            if (p->mostrar_ajuda)
+                imprimir_ajuda();
+            break;
         case SDLK_i:
             p->mostrar_estat = !p->mostrar_estat;
             if (p->mostrar_estat)
@@ -696,6 +748,7 @@ int main(int argc, char **argv)
         goto fim;
     }
     printf("Video na arvore: %ld quadros (%.1f s a %.0f fps)\n", total, total / o.fps, o.fps);
+    printf("Pressione H na janela para ver as teclas.\n");
     repro_iniciar(&p.repro, total, o.fps);
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
