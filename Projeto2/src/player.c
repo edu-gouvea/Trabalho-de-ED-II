@@ -1,22 +1,24 @@
 /*
- * player.c — Fase 2 (8,0 pontos): player SDL que le os quadros DIRETAMENTE
- * da arvore B+, pela funcao de busca (nunca do arquivo recuperado).
+ * player.c — Player SDL que le os quadros DIRETAMENTE da arvore B+, pela
+ * funcao de busca (nunca do arquivo recuperado). Fases 2 e 3.
  *
  * Arquitetura:
  *   - leitor.c: threads trabalhadoras chamam ler_quadro() (fonte_video.c),
  *     que faz 12.150 buscas na arvore por quadro, e deixam os quadros
  *     prontos numa fila circular;
- *   - esta thread (principal): eventos, relogio, textura e desenho.
+ *   - reproducao.c: regras de pausa, pulos e relogio (sem SDL);
+ *   - hud.c: texto, paineis e barra de progresso;
+ *   - este arquivo: janela, eventos (teclado e mouse), textura e desenho.
  *
  * Temporizacao por relogio: o quadro que deveria estar na tela no instante
- * t e a posicao floor((t - t0) * fps). A cada volta do laco pedimos ao
+ * t e a posicao floor((t - t0) * taxa). A cada volta do laco pedimos ao
  * leitor o quadro pronto mais recente ate essa posicao. Se a leitura
  * atrasar, posicoes sao puladas (quadros descartados) e o video continua
  * sincronizado com o relogio, em vez de ficar em camera lenta.
- *
- * Teclas (Fase 2): ESPACO pausa/continua; ESC ou Q sai.
  */
+#include "hud.h"
 #include "leitor.h"
+#include "reproducao.h"
 #include "util.h"
 #include "video.h"
 
@@ -30,6 +32,8 @@
 
 #define JANELA_LARGURA 1280
 #define JANELA_ALTURA   720
+#define PULO_SEGUNDOS   5.0
+#define MAX_ROTEIRO     128
 
 typedef struct {
     const char *dados, *raiz;
@@ -38,35 +42,43 @@ typedef struct {
     size_t cache_mb;
     double fps;
     double duracao;          /* > 0: encerra sozinho apos N segundos (testes) */
+    const char *roteiro;     /* acoes automaticas "t:tecla;t:clique@frac" (testes e demo) */
 } Opcoes;
+
+/* Uma acao do roteiro: no instante t (s desde o inicio), simula uma tecla
+ * ou um clique na barra de progresso. */
+typedef struct {
+    double t;
+    SDL_Keycode tecla;       /* SDLK_UNKNOWN se for clique */
+    double fracao;           /* posicao do clique na barra (0..1) */
+} AcaoRoteiro;
 
 /** Tudo que o player precisa, num unico contexto passado por ponteiro. */
 typedef struct {
+    const Opcoes *o;
     SDL_Window *janela;
     SDL_Renderer *renderer;
     SDL_Texture *textura;
     Leitor *leitor;
-    uint8_t *quadro;          /* quadro exibido (copiado da fila do leitor) */
-    long total;
+    Reproducao repro;
+    uint8_t *quadro;          /* quadro na tela, como veio da arvore */
+    bool tem_quadro;          /* ja exibiu ao menos um quadro */
 
-    /* Relogio de reproducao */
-    double t0;                /* instante (s) em que a posicao 0 deveria aparecer */
-    double taxa;              /* posicoes por segundo */
-    int64_t ultima;           /* posicao exibida por ultimo (-1 = nenhuma) */
-    long quadro_atual;
-    bool aguardando_primeiro; /* relogio so comeca quando o 1o quadro chega */
-    bool pausado;
-    double inicio_pausa;
+    bool osd;                 /* mostra barra e linha de estado */
+    bool arrastando;          /* botao do mouse pressionado sobre a barra */
+    long quadro_arraste;      /* ultimo quadro pedido pelo mouse */
 
-    /* Medidas */
-    uint64_t exibidos;
-    uint64_t descartados;     /* posicoes puladas entre dois quadros exibidos */
+    bool capturar_janela;     /* F12: salvar a proxima imagem desenhada */
+    AcaoRoteiro roteiro[MAX_ROTEIRO];
+    int n_roteiro, prox_roteiro;
+
+    /* fps medido em janelas de ~1 s */
     double fps_medido;
     uint64_t exibidos_janela;
     double inicio_janela;
 } Player;
 
-/* Relogio pedido no enunciado do trabalho: contador de alta resolucao do SDL. */
+/* Relogio de alta resolucao do SDL. */
 static double relogio(void)
 {
     static double freq = 0;
@@ -75,6 +87,10 @@ static double relogio(void)
     return (double)SDL_GetPerformanceCounter() / freq;
 }
 
+/* ------------------------------------------------------------------ */
+/* Linha de comando                                                    */
+/* ------------------------------------------------------------------ */
+
 static void uso(const char *p)
 {
     fprintf(stderr,
@@ -82,11 +98,12 @@ static void uso(const char *p)
             "  -d, --dados ARQ        arvore B+ (padrao arquivos/arquivo.dat)\n"
             "  -r, --raiz ARQ         raiz da arvore (padrao arquivos/raizABM.dat)\n"
             "  -t, --trabalhadoras N  threads de leitura (padrao 3)\n"
-            "      --cache-mb MB      cache de nos por thread (padrao 64)\n"
+            "      --cache-mb MB      cache de nos por thread (padrao 32)\n"
             "      --busca-original   usa bmais_buscar sem cache (lento; para comparar)\n"
             "      --fps F            taxa de reproducao (padrao 30)\n"
             "      --duracao S        fecha sozinho apos S segundos (testes)\n"
-            "Teclas: ESPACO pausa | ESC/Q sai\n", p);
+            "      --roteiro R        acoes automaticas, ex.: \"2:Space;3:Right;4:clique@0.5;5:F12\"\n"
+            "                         (nomes de tecla do SDL: Space, Left, Right, Home, End, R, L...)\n", p);
 }
 
 static bool ler_num(const char *s, double *v)
@@ -102,8 +119,8 @@ static bool ler_num(const char *s, double *v)
 
 static int ler_opcoes(int argc, char **argv, Opcoes *o)
 {
-    *o = (Opcoes){"arquivos/arquivo.dat", "arquivos/raizABM.dat", FONTE_BUSCA_CACHE, 3, 64,
-                  VIDEO_FPS, 0};
+    *o = (Opcoes){"arquivos/arquivo.dat", "arquivos/raizABM.dat", FONTE_BUSCA_CACHE, 3, 32,
+                  VIDEO_FPS, 0, NULL};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         double x;
@@ -125,6 +142,7 @@ static int ler_opcoes(int argc, char **argv, Opcoes *o)
         else if (!strcmp(a, "--cache-mb") && ler_num(v, &x)) o->cache_mb = (size_t)x;
         else if (!strcmp(a, "--fps") && ler_num(v, &x) && x <= 240) o->fps = x;
         else if (!strcmp(a, "--duracao") && ler_num(v, &x)) o->duracao = x;
+        else if (!strcmp(a, "--roteiro")) o->roteiro = v;
         else {
             fprintf(stderr, "Opcao ou valor invalido: %s %s\n", a, v);
             return 1;
@@ -133,10 +151,14 @@ static int ler_opcoes(int argc, char **argv, Opcoes *o)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Desenho                                                             */
+/* ------------------------------------------------------------------ */
+
 /* Envia o quadro (planos Y, U, V consecutivos) para a textura IYUV. */
-static bool enviar_textura(Player *p)
+static bool enviar_textura(Player *p, const uint8_t *yuv)
 {
-    const uint8_t *y = p->quadro;
+    const uint8_t *y = yuv;
     const uint8_t *u = y + VIDEO_TAM_Y;
     const uint8_t *v = u + VIDEO_TAM_UV;
     if (SDL_UpdateYUVTexture(p->textura, NULL, y, VIDEO_LARGURA,
@@ -147,69 +169,87 @@ static bool enviar_textura(Player *p)
     return true;
 }
 
+static void desenhar_osd(Player *p)
+{
+    const Reproducao *r = &p->repro;
+    char agora[16], total[16], linha[160];
+    util_formatar_mmss(repro_segundos(r), agora, sizeof agora);
+    util_formatar_mmss((double)r->total / r->fps, total, sizeof total);
+    snprintf(linha, sizeof linha, "%s / %s   QUADRO %ld/%ld%s",
+             agora, total, r->quadro_atual + 1, r->total,
+             r->pausado ? "   [PAUSADO]" : "");
+
+    SDL_Rect barra = hud_area_barra(VIDEO_LARGURA, VIDEO_ALTURA);
+    int escala = 5;
+    int y = barra.y - 40 - hud_altura_linha(escala);
+    hud_painel(p->renderer, barra.x - 20, y - 16,
+               hud_largura_texto(linha, escala) + 40, hud_altura_linha(escala) + 16, 150);
+    SDL_SetRenderDrawColor(p->renderer, 255, 255, 255, 255);
+    hud_texto(p->renderer, barra.x, y, escala, linha);
+
+    HudBarra b = {r->total, r->quadro_atual, -1, -1, NULL};
+    hud_desenhar_barra(p->renderer, &b, barra);
+}
+
+static void salvar_janela(Player *p);
+
 static void desenhar(Player *p)
 {
     SDL_SetRenderDrawColor(p->renderer, 0, 0, 0, 255);
     SDL_RenderClear(p->renderer);
     /* Com SDL_RenderSetLogicalSize(3840x2160) o SDL escala para a janela
      * mantendo 16:9 e preenche o resto com barras pretas. */
-    SDL_RenderCopy(p->renderer, p->textura, NULL, NULL);
+    if (p->tem_quadro)
+        SDL_RenderCopy(p->renderer, p->textura, NULL, NULL);
+    if (p->osd)
+        desenhar_osd(p);
+    if (p->capturar_janela) {
+        salvar_janela(p);
+        p->capturar_janela = false;
+    }
     SDL_RenderPresent(p->renderer);
 }
 
-static void atualizar_titulo(Player *p, const Opcoes *o)
+static void atualizar_titulo(Player *p)
 {
+    const Reproducao *r = &p->repro;
     char agora[16], total[16], titulo[256];
-    util_formatar_mmss(p->quadro_atual / o->fps, agora, sizeof agora);
-    util_formatar_mmss(p->total / o->fps, total, sizeof total);
+    util_formatar_mmss(repro_segundos(r), agora, sizeof agora);
+    util_formatar_mmss((double)r->total / r->fps, total, sizeof total);
     snprintf(titulo, sizeof titulo,
              "Player B+ | quadro %ld/%ld | %s / %s | %.1f fps | descartados %" PRIu64 " | %s%s",
-             p->quadro_atual + 1, p->total, agora, total, p->fps_medido, p->descartados,
-             o->busca == FONTE_BUSCA_CACHE ? "busca c/ cache" : "busca original",
-             p->pausado ? " | PAUSADO" : "");
+             r->quadro_atual + 1, r->total, agora, total, p->fps_medido, r->descartados,
+             p->o->busca == FONTE_BUSCA_CACHE ? "busca c/ cache" : "busca original",
+             r->pausado ? " | PAUSADO" : "");
     SDL_SetWindowTitle(p->janela, titulo);
 }
 
-static void alternar_pausa(Player *p, double agora)
-{
-    if (p->aguardando_primeiro)
-        return;
-    if (!p->pausado) {
-        p->pausado = true;
-        p->inicio_pausa = agora;
-    } else {
-        /* Desloca o relogio pelo tempo parado: o video continua de onde
-         * estava, sem "pular" o intervalo da pausa. */
-        p->t0 += agora - p->inicio_pausa;
-        p->pausado = false;
-    }
-}
+/* ------------------------------------------------------------------ */
+/* Reproducao                                                          */
+/* ------------------------------------------------------------------ */
 
-/* Uma volta da reproducao: calcula a posicao do relogio e, se mudou, busca
- * o quadro pronto mais recente. Devolve true se um quadro novo chegou. */
+/* Uma volta da reproducao: repassa ao leitor uma sequencia nova (se houve
+ * pulo), calcula a posicao do relogio e busca o quadro pronto mais recente.
+ * Devolve true se um quadro novo chegou. */
 static bool avancar(Player *p, double agora)
 {
-    if (p->pausado)
+    Reproducao *r = &p->repro;
+    if (r->reiniciar_leitor) {
+        leitor_reiniciar(p->leitor, &r->seq);
+        r->reiniciar_leitor = false;
+    }
+    int64_t alvo = repro_alvo(r, agora);
+    if (alvo < 0)
         return false;
-    int64_t alvo = p->aguardando_primeiro ? 0 : (int64_t)floor((agora - p->t0) * p->taxa);
-    leitor_definir_alvo(p->leitor, alvo, p->taxa);
-    if (alvo <= p->ultima)
+    leitor_definir_alvo(p->leitor, alvo, r->taxa);
+    if (alvo <= r->ultima)
         return false;
 
     long quadro;
     int64_t pos;
-    if (!leitor_obter(p->leitor, p->ultima, alvo, p->quadro, &quadro, &pos))
+    if (!leitor_obter(p->leitor, r->ultima, alvo, p->quadro, &quadro, &pos))
         return false;
-
-    if (p->aguardando_primeiro) {
-        p->aguardando_primeiro = false;
-        p->t0 = agora;                       /* a posicao 0 aparece agora */
-    } else {
-        p->descartados += (uint64_t)(pos - p->ultima - 1);
-    }
-    p->ultima = pos;
-    p->quadro_atual = quadro;
-    p->exibidos++;
+    repro_quadro_recebido(r, pos, quadro, agora);
     p->exibidos_janela++;
     return true;
 }
@@ -217,29 +257,185 @@ static bool avancar(Player *p, double agora)
 /* Quanto esperar por eventos antes da proxima verificacao do relogio. */
 static int espera_ms(const Player *p, double agora)
 {
-    if (p->pausado)
-        return 100;
-    if (p->aguardando_primeiro)
+    const Reproducao *r = &p->repro;
+    if (r->aguardando)
         return 10;
-    double proximo = p->t0 + (double)(p->ultima + 1) / p->taxa;
+    if (r->pausado)
+        return 50;
+    double proximo = r->t0 + (double)(r->ultima + 1) / r->taxa;
     double ms = (proximo - agora) * 1e3;
     if (ms <= 0)
-        return 2;   /* atrasado: o quadro ainda nao ficou pronto; o evento do leitor acorda antes */
-    return ms > 100 ? 100 : (int)ms;
+        return 2;   /* atrasado: o evento do leitor acorda o laco quando o quadro ficar pronto */
+    return ms > 50 ? 50 : (int)ms;
 }
 
-static void imprimir_resumo(Player *p, const Opcoes *o, double segundos)
+/* ------------------------------------------------------------------ */
+/* Roteiro automatico e captura da janela (testes, documentacao, demo) */
+/* ------------------------------------------------------------------ */
+
+/* Le "t:acao;t:acao;...". Acao = nome de tecla do SDL ou clique@fracao. */
+static bool ler_roteiro(Player *p, const char *texto)
+{
+    char buf[2048];
+    if (strlen(texto) >= sizeof buf)
+        return false;
+    strcpy(buf, texto);
+    for (char *item = strtok(buf, ";"); item; item = strtok(NULL, ";")) {
+        char *dois_pontos = strchr(item, ':');
+        if (!dois_pontos || p->n_roteiro == MAX_ROTEIRO)
+            return false;
+        *dois_pontos = '\0';
+        AcaoRoteiro a = {atof(item), SDLK_UNKNOWN, 0};
+        const char *acao = dois_pontos + 1;
+        if (!strncmp(acao, "clique@", 7)) {
+            a.fracao = atof(acao + 7);
+        } else {
+            a.tecla = SDL_GetKeyFromName(acao);
+            if (a.tecla == SDLK_UNKNOWN) {
+                fprintf(stderr, "Roteiro: tecla desconhecida '%s'\n", acao);
+                return false;
+            }
+        }
+        p->roteiro[p->n_roteiro++] = a;
+    }
+    return true;
+}
+
+/* Injeta na fila do SDL os eventos cuja hora chegou: o player os trata
+ * exatamente como se viessem do teclado/mouse. */
+static void executar_roteiro(Player *p, double desde_inicio)
+{
+    while (p->prox_roteiro < p->n_roteiro && p->roteiro[p->prox_roteiro].t <= desde_inicio) {
+        const AcaoRoteiro *a = &p->roteiro[p->prox_roteiro++];
+        SDL_Event ev;
+        SDL_zero(ev);
+        if (a->tecla != SDLK_UNKNOWN) {
+            ev.type = SDL_KEYDOWN;
+            ev.key.keysym.sym = a->tecla;
+            SDL_PushEvent(&ev);
+        } else {
+            SDL_Rect b = hud_area_barra(VIDEO_LARGURA, VIDEO_ALTURA);
+            ev.type = SDL_MOUSEBUTTONDOWN;
+            ev.button.button = SDL_BUTTON_LEFT;
+            ev.button.x = b.x + (int)(a->fracao * b.w);
+            ev.button.y = b.y + b.h / 2;
+            SDL_PushEvent(&ev);
+            ev.type = SDL_MOUSEBUTTONUP;
+            SDL_PushEvent(&ev);
+        }
+    }
+}
+
+/* Salva o que esta desenhado na janela (video + HUD) como BMP. Precisa ser
+ * chamada depois de desenhar e ANTES de SDL_RenderPresent. */
+static void salvar_janela(Player *p)
+{
+    int w, h;
+    if (SDL_GetRendererOutputSize(p->renderer, &w, &h) != 0)
+        return;
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!s)
+        return;
+    /* O tamanho logico faz o SDL interpretar retangulos em coordenadas
+     * logicas; desligamos por um instante para ler a saida inteira. */
+    SDL_RenderSetLogicalSize(p->renderer, 0, 0);
+    int rc = SDL_RenderReadPixels(p->renderer, NULL, SDL_PIXELFORMAT_ARGB8888, s->pixels, s->pitch);
+    SDL_RenderSetLogicalSize(p->renderer, VIDEO_LARGURA, VIDEO_ALTURA);
+    char nome[128];
+    snprintf(nome, sizeof nome, "saida/janela_q%03ld_%u.bmp", p->repro.quadro_atual, SDL_GetTicks());
+    if (rc == 0 && util_criar_diretorio_pai(nome) && SDL_SaveBMP(s, nome) == 0)
+        printf("Janela salva em %s\n", nome);
+    else
+        fprintf(stderr, "Falha ao salvar a janela: %s\n", SDL_GetError());
+    SDL_FreeSurface(s);
+}
+
+/* ------------------------------------------------------------------ */
+/* Eventos                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Converte a posicao do mouse em quadro e pula para ele. Durante o
+ * arraste so pula quando o quadro muda, para nao reiniciar o leitor a cada
+ * pixel de movimento. */
+static void pular_pelo_mouse(Player *p, int x, double agora)
+{
+    SDL_Rect barra = hud_area_barra(VIDEO_LARGURA, VIDEO_ALTURA);
+    long q = hud_quadro_no_ponto(barra, p->repro.total, x);
+    if (q != p->quadro_arraste) {
+        p->quadro_arraste = q;
+        repro_ir_para(&p->repro, q, agora);
+    }
+}
+
+/* Trata um evento. Devolve false se o usuario pediu para sair. */
+static bool tratar_evento(Player *p, const SDL_Event *ev, bool *redesenhar)
+{
+    double agora = relogio();
+    Reproducao *r = &p->repro;
+
+    switch (ev->type) {
+    case SDL_QUIT:
+        return false;
+
+    case SDL_WINDOWEVENT:
+        *redesenhar = true;
+        break;
+
+    case SDL_MOUSEBUTTONDOWN:
+        /* Com tamanho logico definido, o SDL ja converte o mouse para
+         * coordenadas 3840x2160. */
+        if (ev->button.button == SDL_BUTTON_LEFT && p->osd
+            && hud_ponto_na_barra(hud_area_barra(VIDEO_LARGURA, VIDEO_ALTURA), ev->button.x, ev->button.y)) {
+            p->arrastando = true;
+            p->quadro_arraste = -1;
+            pular_pelo_mouse(p, ev->button.x, agora);
+        }
+        break;
+    case SDL_MOUSEMOTION:
+        if (p->arrastando)
+            pular_pelo_mouse(p, ev->motion.x, agora);
+        break;
+    case SDL_MOUSEBUTTONUP:
+        if (ev->button.button == SDL_BUTTON_LEFT)
+            p->arrastando = false;
+        break;
+
+    case SDL_KEYDOWN:
+        *redesenhar = true;
+        switch (ev->key.keysym.sym) {
+        case SDLK_ESCAPE:
+        case SDLK_q:      return false;
+        case SDLK_SPACE:  repro_alternar_pausa(r, agora); break;
+        case SDLK_RIGHT:  repro_avancar_segundos(r, +PULO_SEGUNDOS, agora); break;
+        case SDLK_LEFT:   repro_avancar_segundos(r, -PULO_SEGUNDOS, agora); break;
+        case SDLK_PERIOD: repro_passo_quadro(r, +1, agora); break;
+        case SDLK_COMMA:  repro_passo_quadro(r, -1, agora); break;
+        case SDLK_HOME:   repro_ir_para(r, 0, agora); break;
+        case SDLK_END:    repro_ir_para(r, r->total - 1, agora); break;
+        case SDLK_o:      p->osd = !p->osd; break;
+        case SDLK_F12:    p->capturar_janela = true; break;
+        default: break;
+        }
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
+static void imprimir_resumo(Player *p, double segundos)
 {
     LeitorEstat e;
     leitor_estatisticas(p->leitor, &e);
+    const Reproducao *r = &p->repro;
     printf("\n=== Resumo do player ===\n");
     printf("Busca             : %s, %d thread(s) de leitura\n",
-           o->busca == FONTE_BUSCA_CACHE ? "com cache de nos" : "original (bmais_buscar)",
-           o->trabalhadoras);
+           p->o->busca == FONTE_BUSCA_CACHE ? "com cache de nos" : "original (bmais_buscar)",
+           p->o->trabalhadoras);
     printf("Tempo de execucao : %.1f s\n", segundos);
-    printf("Quadros exibidos  : %" PRIu64 " (%.1f fps em media)\n", p->exibidos,
-           segundos > 0 ? (double)p->exibidos / segundos : 0.0);
-    printf("Quadros descartados (atraso): %" PRIu64 "\n", p->descartados);
+    printf("Quadros exibidos  : %" PRIu64 " (%.1f fps em media)\n", r->exibidos,
+           segundos > 0 ? (double)r->exibidos / segundos : 0.0);
+    printf("Quadros descartados (atraso): %" PRIu64 "\n", r->descartados);
     printf("Montagem de quadro: media %.1f ms, maximo %.1f ms (%" PRIu64 " montados)\n",
            e.ms_medio, e.ms_maximo, e.montados);
     printf("Buscas na arvore  : %" PRIu64 "\n", e.fonte.buscas);
@@ -251,6 +447,10 @@ static void imprimir_resumo(Player *p, const Opcoes *o, double segundos)
                e.fonte.cache.nos_lidos_disco, (double)e.fonte.cache.bytes_lidos_disco / 1048576.0);
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* Programa principal                                                  */
+/* ------------------------------------------------------------------ */
 
 int main(int argc, char **argv)
 {
@@ -264,9 +464,12 @@ int main(int argc, char **argv)
     int ret = 1;
     Player p;
     memset(&p, 0, sizeof p);
-    p.ultima = -1;
-    p.aguardando_primeiro = true;
-    p.taxa = o.fps;
+    p.o = &o;
+    p.osd = true;
+    if (o.roteiro && !ler_roteiro(&p, o.roteiro)) {
+        fprintf(stderr, "Roteiro invalido: %s\n", o.roteiro);
+        return 1;
+    }
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "SDL_Init falhou: %s\n", SDL_GetError());
@@ -292,9 +495,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Falha ao abrir o video na arvore: %s\n", erro);
         goto fim;
     }
-    p.total = leitor_total_quadros(p.leitor);
-    printf("Video na arvore: %ld quadros (%.1f s a %.0f fps)\n", p.total, p.total / o.fps, o.fps);
-    leitor_reiniciar(p.leitor, 0, +1, true);   /* Fase 2: do inicio, para frente, em loop */
+    long total = leitor_total_quadros(p.leitor);
+    printf("Video na arvore: %ld quadros (%.1f s a %.0f fps)\n", total, total / o.fps, o.fps);
+    repro_iniciar(&p.repro, total, o.fps);
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     p.janela = SDL_CreateWindow("Player B+", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
@@ -327,33 +530,25 @@ int main(int argc, char **argv)
     ret = 0;
 
     while (rodando) {
+        executar_roteiro(&p, relogio() - inicio);
         SDL_Event ev;
         if (SDL_WaitEventTimeout(&ev, espera_ms(&p, relogio()))) {
             do {
-                if (ev.type == SDL_QUIT) {
+                if (!tratar_evento(&p, &ev, &redesenhar))
                     rodando = false;
-                } else if (ev.type == SDL_KEYDOWN) {
-                    SDL_Keycode k = ev.key.keysym.sym;
-                    if (k == SDLK_ESCAPE || k == SDLK_q)
-                        rodando = false;
-                    else if (k == SDLK_SPACE)
-                        alternar_pausa(&p, relogio());
-                } else if (ev.type == SDL_WINDOWEVENT) {
-                    redesenhar = true;    /* redimensionada/exposta: redesenha */
-                }
-                /* evento_pronto nao precisa de tratamento: so acorda o laco */
             } while (SDL_PollEvent(&ev));
         }
 
         double agora = relogio();
         if (avancar(&p, agora)) {
-            if (!enviar_textura(&p)) {
+            if (!enviar_textura(&p, p.quadro)) {
                 ret = 1;
                 break;
             }
+            p.tem_quadro = true;
             redesenhar = true;
         }
-        if (redesenhar && !p.aguardando_primeiro) {
+        if (redesenhar) {
             desenhar(&p);
             redesenhar = false;
         }
@@ -365,7 +560,7 @@ int main(int argc, char **argv)
                 p.exibidos_janela = 0;
                 p.inicio_janela = agora;
             }
-            atualizar_titulo(&p, &o);
+            atualizar_titulo(&p);
             ultimo_titulo = agora;
         }
 
@@ -378,7 +573,7 @@ int main(int argc, char **argv)
         if (o.duracao > 0 && agora - inicio >= o.duracao)
             rodando = false;
     }
-    imprimir_resumo(&p, &o, relogio() - inicio);
+    imprimir_resumo(&p, relogio() - inicio);
 
 fim:
     /* Ordem inversa da criacao. O leitor para as threads antes de liberar. */

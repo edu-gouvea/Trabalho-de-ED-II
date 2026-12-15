@@ -36,7 +36,7 @@ BIN   = bin
 OBJ_BPLUS = $(BUILD)/bmais.o $(BUILD)/pilha.o
 OBJ_UTIL  = $(BUILD)/util.o
 OBJ_FONTE = $(BUILD)/fonte_video.o $(BUILD)/cache_hash.o $(OBJ_BPLUS) $(OBJ_UTIL)
-OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(OBJ_FONTE)
+OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o $(BUILD)/reproducao.o $(OBJ_FONTE)
 
 .PHONY: all recuperar player medir debug clean
 
@@ -58,7 +58,7 @@ $(BIN)/player: $(OBJ_PLAYER) | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(SDL_LIBS) -lm
 
 # Arquivos que incluem SDL precisam das flags dele.
-$(BUILD)/player.o $(BUILD)/leitor.o: CPPFLAGS += $(SDL_CFLAGS)
+$(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o: CPPFLAGS += $(SDL_CFLAGS)
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<

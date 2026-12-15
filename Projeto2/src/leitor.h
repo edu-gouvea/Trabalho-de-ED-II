@@ -12,11 +12,11 @@
  * arquivo maior que a RAM, o gargalo e o disco, e varias leituras
  * simultaneas aproveitam melhor um SSD NVMe do que uma so.
  *
- * Sequencia de reproducao: depois de leitor_reiniciar(inicio, passo, loop),
- * a "posicao" s = 0, 1, 2, ... corresponde ao quadro inicio + s*passo (com
- * volta ao inicio se loop). O consumidor pede pela posicao s, calculada a
- * partir do relogio; isso permite tocar para tras (passo = -1) e descartar
- * quadros atrasados com a mesma logica.
+ * Sequencia de reproducao: depois de leitor_reiniciar(seq), a "posicao"
+ * s = 0, 1, 2, ... corresponde ao quadro sequencia_quadro(seq, s) (ver
+ * reproducao.h). O consumidor pede pela posicao s, calculada a partir do
+ * relogio; isso permite tocar para tras, em outra velocidade ou em loop A-B
+ * e descartar quadros atrasados com a mesma logica.
  */
 #ifndef LEITOR_H
 #define LEITOR_H
@@ -26,6 +26,7 @@
 #include <stdint.h>
 
 #include "fonte_video.h"
+#include "reproducao.h"
 
 typedef struct Leitor Leitor;
 
@@ -62,10 +63,10 @@ void leitor_destruir(Leitor *L);
 long leitor_total_quadros(const Leitor *L);
 
 /**
- * @brief Recomeca a sequencia: posicao 0 = quadro "inicio", cada posicao
- *        seguinte anda "passo" quadros. Descarta tudo que estava na fila.
+ * @brief Recomeca a reproducao com uma nova sequencia de quadros (pulo,
+ *        inversao, velocidade, loop...). Descarta tudo que estava na fila.
  */
-void leitor_reiniciar(Leitor *L, long inicio, int passo, bool loop);
+void leitor_reiniciar(Leitor *L, const Sequencia *seq);
 
 /**
  * @brief Informa em que posicao o consumidor esta e a que ritmo (posicoes
@@ -84,12 +85,6 @@ void leitor_definir_alvo(Leitor *L, int64_t alvo, double posicoes_por_segundo);
  */
 bool leitor_obter(Leitor *L, int64_t ultima, int64_t alvo, uint8_t *destino,
                   long *quadro, int64_t *posicao);
-
-/** Ultima posicao valida da sequencia atual (-1 se ha loop: infinita). */
-int64_t leitor_ultima_posicao(const Leitor *L);
-
-/** Quadro correspondente a uma posicao da sequencia atual. */
-long leitor_quadro_da_posicao(const Leitor *L, int64_t posicao);
 
 /** true se alguma trabalhadora falhou; copia a mensagem. */
 bool leitor_falhou(Leitor *L, char *msg, size_t tam);

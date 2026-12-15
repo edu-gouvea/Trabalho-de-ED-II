@@ -58,9 +58,7 @@ struct Leitor {
     /* Sequencia atual */
     bool ativo;
     uint64_t geracao;
-    long inicio;
-    int passo;
-    bool loop;
+    Sequencia seq;
     int64_t ultima_pos;          /* -1 = infinita (loop) */
     int64_t prox_pos;            /* proxima posicao a ser reservada */
     int64_t base;                /* posicoes < base nao interessam mais */
@@ -75,18 +73,6 @@ struct Leitor {
     double soma_s, max_s;
 };
 
-/* ---- Mapeamento posicao -> quadro ---- */
-
-static long quadro_da_posicao(const Leitor *L, int64_t p)
-{
-    int64_t q = (int64_t)L->inicio + p * L->passo;
-    if (L->loop)
-        q = ((q % L->total) + L->total) % L->total;   /* modulo sempre >= 0 */
-    return (long)q;
-}
-
-long leitor_quadro_da_posicao(const Leitor *L, int64_t p) { return quadro_da_posicao(L, p); }
-int64_t leitor_ultima_posicao(const Leitor *L) { return L->ultima_pos; }
 long leitor_total_quadros(const Leitor *L) { return L->total; }
 
 /* Slot reaproveitavel? PRONTO obsoleto conta como livre. */
@@ -142,7 +128,7 @@ static int trabalhar(void *arg)
 
         int64_t pos = L->prox_pos++;
         uint64_t ger = L->geracao;
-        long quadro = quadro_da_posicao(L, pos);
+        long quadro = sequencia_quadro(&L->seq, pos);
         s->estado = SLOT_MONTANDO;
         s->geracao = ger;
         s->posicao = pos;
@@ -199,7 +185,6 @@ Leitor *leitor_criar(const LeitorConfig *cfg, char *erro, size_t tam_erro)
     L->n_trab = nt;
     L->n_slots = ns;
     L->evento = cfg->evento_pronto;
-    L->passo = 1;
     L->mtx = SDL_CreateMutex();
     L->cond = SDL_CreateCond();
     L->slots = calloc((size_t)ns, sizeof *L->slots);
@@ -266,20 +251,13 @@ void leitor_destruir(Leitor *L)
     free(L);
 }
 
-void leitor_reiniciar(Leitor *L, long inicio, int passo, bool loop)
+void leitor_reiniciar(Leitor *L, const Sequencia *seq)
 {
     SDL_LockMutex(L->mtx);
     L->geracao++;
     L->ativo = true;
-    L->inicio = inicio < 0 ? 0 : inicio >= L->total ? L->total - 1 : inicio;
-    L->passo = passo == 0 ? 1 : passo;
-    L->loop = loop;
-    if (loop)
-        L->ultima_pos = -1;
-    else if (L->passo > 0)
-        L->ultima_pos = (L->total - 1 - L->inicio) / L->passo;
-    else
-        L->ultima_pos = L->inicio / -L->passo;
+    L->seq = *seq;
+    L->ultima_pos = sequencia_ultima_posicao(seq);
     L->prox_pos = 0;
     L->base = 0;
     L->alvo = 0;
