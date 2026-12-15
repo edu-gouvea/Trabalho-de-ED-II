@@ -5,7 +5,10 @@
 #   make recuperar    so o recuperador (Fase 1)
 #   make player       so o player SDL (Fases 2 e 3)
 #   make medir        ferramenta de medicao de desempenho da leitura de quadros
+#   make exportar     exporta trecho .yuv ou quadro .bmp lidos da arvore (Fase 3)
+#   make testes       compila e roda os testes unitarios (sem arquivo.dat)
 #   make debug        recompila tudo com -g -fsanitize=address,undefined
+#                     (ou MODO=debug em qualquer alvo, ex.: make MODO=debug testes)
 #   make clean        apaga build/ e bin/
 #
 # -D_FILE_OFFSET_BITS=64: o arquivo.dat tem 7,58 GB, entao off_t/fseeko
@@ -31,6 +34,13 @@ SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || sdl2-config --libs 2
 
 BUILD = build
 BIN   = bin
+
+# Marca do modo de compilacao. Os objetos dependem dela: ao trocar de
+# release para debug (ou o contrario) a marca do outro modo e apagada, a
+# nova e criada mais recente que os .o e tudo e recompilado. Sem isso,
+# objetos com ASan de um "make debug" anterior entrariam no link de um
+# alvo release (ex.: "make testes") e o link falharia.
+MARCA = $(BUILD)/.modo-$(MODO)
 
 # Objetos comuns aos programas
 OBJ_BPLUS = $(BUILD)/bmais.o $(BUILD)/pilha.o
@@ -67,7 +77,7 @@ $(BIN)/testes: $(BUILD)/testes.o $(BUILD)/cache_hash.o $(BUILD)/reproducao.o $(B
                $(BUILD)/imagem.o | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lm
 
-$(BUILD)/%.o: tests/%.c | $(BUILD)
+$(BUILD)/%.o: tests/%.c $(MARCA) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 $(BIN)/player: $(OBJ_PLAYER) | $(BIN)
@@ -82,11 +92,15 @@ ifneq ($(MODO),debug)
 $(BUILD)/filtros.o: CFLAGS += -O3
 endif
 
-$(BUILD)/%.o: src/%.c | $(BUILD)
+$(BUILD)/%.o: src/%.c $(MARCA) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-$(BUILD)/%.o: src/bplus/%.c | $(BUILD)
+$(BUILD)/%.o: src/bplus/%.c $(MARCA) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(MARCA): | $(BUILD)
+	rm -f $(BUILD)/.modo-*
+	touch $@
 
 $(BUILD) $(BIN):
 	mkdir -p $@
