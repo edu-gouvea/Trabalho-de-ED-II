@@ -39,7 +39,7 @@ OBJ_FONTE = $(BUILD)/fonte_video.o $(BUILD)/cache_hash.o $(OBJ_BPLUS) $(OBJ_UTIL
 OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o $(BUILD)/reproducao.o \
              $(BUILD)/filtros.o $(BUILD)/imagem.o $(OBJ_FONTE)
 
-.PHONY: all recuperar player medir exportar debug clean
+.PHONY: all recuperar player medir exportar testes debug clean
 
 all: recuperar player medir exportar
 
@@ -58,6 +58,17 @@ $(BIN)/medir: $(BUILD)/medir.o $(OBJ_FONTE) | $(BIN)
 
 $(BIN)/exportar: $(BUILD)/exportar.o $(BUILD)/filtros.o $(BUILD)/imagem.o $(OBJ_FONTE) | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lm
+
+# Testes unitarios (sem arquivo.dat e sem janela). Compila e executa.
+testes: $(BIN)/testes
+	./$(BIN)/testes
+
+$(BIN)/testes: $(BUILD)/testes.o $(BUILD)/cache_hash.o $(BUILD)/reproducao.o $(BUILD)/filtros.o \
+               $(BUILD)/imagem.o | $(BIN)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lm
+
+$(BUILD)/%.o: tests/%.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 $(BIN)/player: $(OBJ_PLAYER) | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(SDL_LIBS) -lm
