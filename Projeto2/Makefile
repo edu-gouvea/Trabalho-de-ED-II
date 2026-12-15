@@ -37,7 +37,7 @@ OBJ_BPLUS = $(BUILD)/bmais.o $(BUILD)/pilha.o
 OBJ_UTIL  = $(BUILD)/util.o
 OBJ_FONTE = $(BUILD)/fonte_video.o $(BUILD)/cache_hash.o $(OBJ_BPLUS) $(OBJ_UTIL)
 OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o $(BUILD)/reproducao.o \
-             $(BUILD)/filtros.o $(OBJ_FONTE)
+             $(BUILD)/filtros.o $(BUILD)/imagem.o $(OBJ_FONTE)
 
 .PHONY: all recuperar player medir debug clean
 

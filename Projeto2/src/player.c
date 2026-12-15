@@ -17,6 +17,7 @@
  * sincronizado com o relogio, em vez de ficar em camera lenta.
  */
 #include "hud.h"
+#include "imagem.h"
 #include "leitor.h"
 #include "reproducao.h"
 #include "util.h"
@@ -62,7 +63,7 @@ typedef struct {
     SDL_Texture *textura;
     Leitor *leitor;
     Reproducao repro;
-    uint8_t *quadro;          /* quadro na tela, como veio da arvore */
+    uint8_t *quadro;          /* quadro na tela (ja com o filtro, se houver) */
     bool tem_quadro;          /* ja exibiu ao menos um quadro */
 
     bool osd;                 /* mostra barra e linha de estado */
@@ -426,6 +427,33 @@ static void executar_roteiro(Player *p, double desde_inicio)
     }
 }
 
+/* Tecla S: grava o quadro atual em resolucao total (3840x2160), com o
+ * filtro aplicado e sem o HUD, convertendo YUV -> RGB (BT.601) em imagem.c.
+ * Roda na thread principal (~0,1-0,2 s para 25 MB); durante a reproducao
+ * isso causa alguns descartes, o que e aceitavel para uma captura. */
+static void capturar_quadro(Player *p)
+{
+    if (!p->tem_quadro)
+        return;
+    char nome[128], erro[256];
+    if (p->ajuste.tipo != FILTRO_NENHUM || p->ajuste.brilho || p->ajuste.contraste != 1.0)
+        snprintf(nome, sizeof nome, "saida/captura_q%03ld_%s.bmp", p->repro.quadro_atual + 1,
+                 p->ajuste.tipo == FILTRO_NENHUM ? "ajuste" : filtro_nome(p->ajuste.tipo));
+    else
+        snprintf(nome, sizeof nome, "saida/captura_q%03ld.bmp", p->repro.quadro_atual + 1);
+    for (char *c = nome; *c; c++)   /* "BORDAS (SOBEL)" -> nome de arquivo sem espacos */
+        if (*c == ' ' || *c == '(' || *c == ')')
+            *c = '_';
+    if (!util_criar_diretorio_pai(nome)) {
+        fprintf(stderr, "Falha ao criar o diretorio de %s\n", nome);
+        return;
+    }
+    if (imagem_salvar_bmp(nome, p->quadro, VIDEO_LARGURA, VIDEO_ALTURA, erro, sizeof erro))
+        printf("Quadro %ld salvo em %s\n", p->repro.quadro_atual + 1, nome);
+    else
+        fprintf(stderr, "Falha na captura: %s\n", erro);
+}
+
 /* Salva o que esta desenhado na janela (video + HUD) como BMP. Precisa ser
  * chamada depois de desenhar e ANTES de SDL_RenderPresent. */
 static void salvar_janela(Player *p)
@@ -540,6 +568,7 @@ static bool tratar_evento(Player *p, const SDL_Event *ev, bool *redesenhar)
         case SDLK_END:    repro_ir_para(r, r->total - 1, agora); break;
         case SDLK_o:      p->osd = !p->osd; break;
         case SDLK_r:      repro_inverter(r, agora); break;
+        case SDLK_s:      capturar_quadro(p); break;
         case SDLK_EQUALS:
         case SDLK_PLUS:
         case SDLK_KP_PLUS: repro_mudar_velocidade(r, +1, agora); break;
