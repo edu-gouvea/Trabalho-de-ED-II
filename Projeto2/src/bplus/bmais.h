@@ -84,4 +84,62 @@ bool bmais_percorrer_folhas(BMais *arvore,
                             bool (*visitar)(const tItem *item, void *ctx),
                             void *ctx);
 
+/* ------------------------------------------------------------------------
+ * [NOVO] Busca com cache de nos (Fase 2)
+ *
+ * A bmais_buscar original le 4 nos inteiros (4 x 104 KB) do disco a cada
+ * chamada. Montar um quadro exige 12.150 buscas, o que da ~5 GB copiados e
+ * ~0,3 s por quadro. O cache guarda nos ja lidos numa tabela hash com LRU
+ * (cache_hash.c), indexada pelo numero do no. A descida pela arvore e
+ * IDENTICA a da bmais_buscar; muda apenas de onde o no vem.
+ *
+ * O cache supoe que a arvore nao e alterada enquanto ele existe (somente
+ * leitura), o que vale para todo este projeto.
+ * ------------------------------------------------------------------------ */
+#include <stdint.h>
+#include "cache_hash.h"
+
+typedef struct BMaisCache BMaisCache;
+
+/** Estatisticas do cache de nos. */
+typedef struct {
+    uint64_t nos_lidos_disco;    /**< leituras de no que foram ao arquivo */
+    uint64_t bytes_lidos_disco;  /**< bytes efetivamente lidos do arquivo */
+    CacheEstatisticas hash;      /**< acertos, faltas, colisoes, ocupacao... */
+} BMaisCacheEstat;
+
+/**
+ * @brief Cria um cache de nos com orcamento de memoria.
+ * @param capacidade_bytes memoria maxima para nos guardados (minimo 1 MB,
+ *        para caber ao menos o caminho raiz -> folha).
+ * @return o cache, ou NULL se faltar memoria.
+ */
+BMaisCache *bmais_cache_criar(size_t capacidade_bytes);
+
+/** Libera o cache e todos os nos guardados. Aceita NULL. */
+void bmais_cache_destruir(BMaisCache *cache);
+
+/**
+ * @brief Mesma busca de bmais_buscar(), mas obtendo os nos do cache e so
+ *        lendo do disco os que faltam.
+ *
+ * No cache cada no e guardado de forma COMPACTA: so a parte util do
+ * registro de 104.016 bytes. Num no interno sao o cabecalho, as chaves e os
+ * filhos (~820 bytes); numa folha, o cabecalho e os n itens (~53 KB com 51
+ * itens). O formato do arquivo nao muda: apenas deixamos de ler (e de
+ * guardar) as partes vazias do registro.
+ *
+ * @return true se achou (copia o item para *item se item != NULL); false
+ *         se a chave nao existe ou houve erro (ver bmais_cache_erro()).
+ * @note O(log_m n) acessos a no; cada acesso e O(1) em media na hash e so
+ *       vai ao disco em caso de falta.
+ */
+bool bmais_buscar_cache(BMais *arvore, BMaisCache *cache, int chave, tItem *item);
+
+/** true se alguma leitura de no falhou ou encontrou dado invalido. */
+bool bmais_cache_erro(const BMaisCache *cache);
+
+/** Copia as estatisticas acumuladas do cache. */
+void bmais_cache_estatisticas(const BMaisCache *cache, BMaisCacheEstat *e);
+
 #endif

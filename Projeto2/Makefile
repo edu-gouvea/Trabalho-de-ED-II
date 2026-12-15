@@ -3,6 +3,8 @@
 # Alvos:
 #   make / make all   compila todos os programas (bin/)
 #   make recuperar    so o recuperador (Fase 1)
+#   make player       so o player SDL (Fases 2 e 3)
+#   make medir        ferramenta de medicao de desempenho da leitura de quadros
 #   make debug        recompila tudo com -g -fsanitize=address,undefined
 #   make clean        apaga build/ e bin/
 #
@@ -23,21 +25,40 @@ else
   LDFLAGS =
 endif
 
+# SDL2: tenta pkg-config e, se nao houver, sdl2-config. So o player usa.
+SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null || sdl2-config --cflags 2>/dev/null)
+SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || sdl2-config --libs 2>/dev/null)
+
 BUILD = build
 BIN   = bin
 
 # Objetos comuns aos programas
 OBJ_BPLUS = $(BUILD)/bmais.o $(BUILD)/pilha.o
 OBJ_UTIL  = $(BUILD)/util.o
+OBJ_FONTE = $(BUILD)/fonte_video.o $(BUILD)/cache_hash.o $(OBJ_BPLUS) $(OBJ_UTIL)
+OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(OBJ_FONTE)
 
-.PHONY: all recuperar debug clean
+.PHONY: all recuperar player medir debug clean
 
-all: recuperar
+all: recuperar player medir
 
 recuperar: $(BIN)/recuperar
+player: $(BIN)/player
+medir: $(BIN)/medir
 
-$(BIN)/recuperar: $(BUILD)/recuperar.o $(OBJ_BPLUS) $(OBJ_UTIL) | $(BIN)
+# bmais.o depende de cache_hash.o (busca com cache), entao todo programa que
+# usa a arvore tambem liga cache_hash.o.
+$(BIN)/recuperar: $(BUILD)/recuperar.o $(OBJ_BPLUS) $(BUILD)/cache_hash.o $(OBJ_UTIL) | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(BIN)/medir: $(BUILD)/medir.o $(OBJ_FONTE) | $(BIN)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(BIN)/player: $(OBJ_PLAYER) | $(BIN)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(SDL_LIBS) -lm
+
+# Arquivos que incluem SDL precisam das flags dele.
+$(BUILD)/player.o $(BUILD)/leitor.o: CPPFLAGS += $(SDL_CFLAGS)
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<

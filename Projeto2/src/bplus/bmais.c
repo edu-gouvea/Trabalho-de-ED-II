@@ -22,6 +22,9 @@
  *  3. [NOVO] bmais_percorrer_folhas(): varredura sequencial pela lista
  *     encadeada de folhas (campo "proxima"), usada para comparar com a
  *     recuperacao chave a chave. Nao altera nada na arvore.
+ *  4. [NOVO] Cache de nos (bmais_cache_* e bmais_buscar_cache), no fim do
+ *     arquivo: a mesma descida da bmais_buscar, com os nos vindos de uma
+ *     tabela hash LRU em vez de lidos inteiros do disco a cada busca.
  *
  * Todo o restante (insercao, remocao, busca) esta identico ao original.
  */
@@ -617,4 +620,183 @@ bool bmais_remover(BMais *a, int chave)
     if (!corrigir_folha(a, &caminho, folha_num, eh_folha, menor_mudou))
         return false;
     return a->raiz == raiz_anterior || salvar_raiz(a);
+}
+
+/* ========================================================================
+ * [NOVO] Cache de nos (Fase 2)
+ * ======================================================================== */
+
+#include <stddef.h>
+#include <stdlib.h>
+
+/* Inicio do registro em disco: eh_folha, n, proxima e chaves[]. Tem
+ * exatamente o mesmo layout do comeco de tNo; o _Static_assert garante isso
+ * em tempo de compilacao, em qualquer compilador ou plataforma. */
+typedef struct {
+    bool eh_folha;
+    int n;
+    int proxima;
+    int chaves[BMAIS_MAX];
+} tNoCabecalho;
+
+_Static_assert(sizeof(tNoCabecalho) == offsetof(tNo, itens),
+               "tNoCabecalho precisa coincidir com o inicio de tNo");
+
+/* No como fica guardado no cache: so o que a busca usa. "itens" e um membro
+ * de vetor flexivel (C99): a folha aloca exatamente n itens, o no interno 0. */
+typedef struct {
+    bool eh_folha;
+    int n;
+    int proxima;
+    int chaves[BMAIS_MAX];
+    int filhos[BMAIS_MAX + 1];
+    tItem itens[];
+} NoCompacto;
+
+struct BMaisCache {
+    CacheHash *hash;
+    uint64_t nos_lidos_disco;
+    uint64_t bytes_lidos_disco;
+    bool erro;
+};
+
+static void liberar_no(void *valor, void *ctx)
+{
+    (void)ctx;
+    free(valor);
+}
+
+BMaisCache *bmais_cache_criar(size_t capacidade_bytes)
+{
+    if (capacidade_bytes < (size_t)1 << 20)
+        capacidade_bytes = (size_t)1 << 20;
+    BMaisCache *c = calloc(1, sizeof *c);
+    if (!c)
+        return NULL;
+    /* Estimativa de entradas para o tamanho inicial da hash: nos internos
+     * sao pequenos e folhas ~53 KB; 4096 baldes evitam redimensionar logo. */
+    c->hash = cache_criar(capacidade_bytes, 4096, liberar_no, NULL);
+    if (!c->hash) {
+        free(c);
+        return NULL;
+    }
+    return c;
+}
+
+void bmais_cache_destruir(BMaisCache *c)
+{
+    if (!c)
+        return;
+    cache_destruir(c->hash);
+    free(c);
+}
+
+bool bmais_cache_erro(const BMaisCache *c)
+{
+    return c->erro;
+}
+
+void bmais_cache_estatisticas(const BMaisCache *c, BMaisCacheEstat *e)
+{
+    e->nos_lidos_disco = c->nos_lidos_disco;
+    e->bytes_lidos_disco = c->bytes_lidos_disco;
+    cache_estatisticas(c->hash, &e->hash);
+}
+
+/*
+ * Le do disco apenas as partes uteis do no "numero":
+ *   1. o cabecalho (412 bytes no inicio do registro);
+ *   2a. se for folha: os n itens, que vem logo em seguida (sem novo seek);
+ *   2b. se for interno: os n+1 filhos, no fim do registro (offset 103.612).
+ * n e validado antes de ser usado como tamanho: um arquivo corrompido nao
+ * pode nos fazer ler alem dos vetores.
+ */
+static NoCompacto *ler_no_compacto(BMais *a, int numero, size_t *tamanho)
+{
+    tNoCabecalho cab;
+    bmais_off_t base = posicao(numero);
+    if (BMAIS_FSEEK(a->dados, base, SEEK_SET) != 0
+        || fread(&cab, sizeof cab, 1, a->dados) != 1
+        || cab.n < 0 || cab.n > BMAIS_MAX)
+        return NULL;
+
+    size_t n_itens = cab.eh_folha ? (size_t)cab.n : 0;
+    *tamanho = sizeof(NoCompacto) + n_itens * sizeof(tItem);
+    NoCompacto *no = malloc(*tamanho);
+    if (!no)
+        return NULL;
+    no->eh_folha = cab.eh_folha;
+    no->n = cab.n;
+    no->proxima = cab.proxima;
+    memcpy(no->chaves, cab.chaves, sizeof cab.chaves);
+
+    bool ok;
+    if (cab.eh_folha) {
+        ok = n_itens == 0
+            || fread(no->itens, sizeof(tItem), n_itens, a->dados) == n_itens;
+    } else {
+        size_t n_filhos = (size_t)cab.n + 1;
+        ok = BMAIS_FSEEK(a->dados, base + (bmais_off_t)offsetof(tNo, filhos), SEEK_SET) == 0
+            && fread(no->filhos, sizeof(int), n_filhos, a->dados) == n_filhos;
+    }
+    if (!ok) {
+        free(no);
+        return NULL;
+    }
+    return no;
+}
+
+/* Devolve o no pedido: do cache (acerto) ou do disco (falta, e entao o
+ * guarda). O ponteiro vale ate a proxima chamada, que pode expulsa-lo. */
+static const NoCompacto *obter_no(BMais *a, BMaisCache *c, int numero)
+{
+    if (numero == NULO)
+        return NULL;
+    NoCompacto *no = cache_obter(c->hash, (uint64_t)numero);
+    if (no)
+        return no;
+
+    size_t tamanho = 0;
+    no = ler_no_compacto(a, numero, &tamanho);
+    if (!no) {
+        c->erro = true;
+        return NULL;
+    }
+    c->nos_lidos_disco++;
+    c->bytes_lidos_disco += sizeof(tNoCabecalho)
+        + (no->eh_folha ? (uint64_t)no->n * sizeof(tItem)
+                        : (uint64_t)(no->n + 1) * sizeof(int));
+    if (!cache_inserir(c->hash, (uint64_t)numero, no, tamanho)) {
+        /* Nao coube (impossivel com capacidade >= 1 MB) ou faltou memoria. */
+        free(no);
+        c->erro = true;
+        return NULL;
+    }
+    return no;
+}
+
+/* Mesma logica de bmais_buscar(), linha a linha: so trocamos
+ * "ler_no(a, posAtual, &noAtual)" por "obter_no(a, c, posAtual)". */
+bool bmais_buscar_cache(BMais *a, BMaisCache *c, int chave, tItem *item)
+{
+    const NoCompacto *noAtual;
+    int posAtual = a->raiz;
+
+    while ((noAtual = obter_no(a, c, posAtual)) != NULL) {
+        int teto = 0;
+        if (noAtual->eh_folha) {
+            while (teto < noAtual->n && noAtual->itens[teto].chave < chave)
+                teto++;
+            if (teto < noAtual->n && noAtual->itens[teto].chave == chave) {
+                if (item)
+                    *item = noAtual->itens[teto];
+                return true;
+            }
+            return false;
+        }
+        while (teto < noAtual->n && chave >= noAtual->chaves[teto])
+            teto++;
+        posAtual = noAtual->filhos[teto];
+    }
+    return false;
 }
