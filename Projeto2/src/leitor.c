@@ -46,6 +46,8 @@ typedef struct {
 typedef struct {
     struct Leitor *L;
     FonteVideo *fonte;           /* exclusiva desta thread */
+    Filtros *filtros;            /* buffers auxiliares dos filtros desta thread */
+    uint8_t *bruto;              /* quadro original quando ha filtro a aplicar */
     SDL_Thread *thread;
     FonteEstat est;              /* copia publicada sob o mutex */
 } Trabalhadora;
@@ -84,6 +86,9 @@ struct Leitor {
     uint8_t *pool[POOL_MAX];
     int n_pool;
     bool destruindo;          /* em leitor_destruir: devolver_buffer so libera */
+    AjusteImagem ajuste;      /* filtro atual (lido pelas trabalhadoras sob o mutex) */
+    uint64_t filtrados;
+    double soma_filtro_s;
     uint64_t obtidos_cache, obtidos_arvore;
     double soma_cache_s, soma_arvore_s;
 };
@@ -207,22 +212,37 @@ static int trabalhar(void *arg)
         s->geracao = ger;
         s->posicao = pos;
         s->quadro = quadro;
+        AjusteImagem aj = L->ajuste;
+        bool filtrar = ajuste_ativo(&aj);
         SDL_UnlockMutex(L->mtx);
 
         /* Parte lenta, sem a trava da fila: primeiro o cache de quadros;
          * se nao estiver la, 12.150 buscas na arvore (e guarda no cache). */
+        /* Com filtro, o quadro original vai para t->bruto e o filtro
+         * escreve o resultado no slot; sem filtro, direto no slot. */
+        uint8_t *destino = filtrar ? t->bruto : s->dados;
         double t0 = util_agora();
         int rc = 0;
-        bool do_cache = cache_quadros_copiar(L, quadro, s->dados);
+        bool do_cache = cache_quadros_copiar(L, quadro, destino);
         if (!do_cache) {
-            rc = ler_quadro(t->fonte, quadro, s->dados);
+            rc = ler_quadro(t->fonte, quadro, destino);
             if (rc == 0)
-                cache_quadros_guardar(L, quadro, s->dados);
+                cache_quadros_guardar(L, quadro, destino);
         }
         double dt = util_agora() - t0;
+        double dt_filtro = 0;
+        if (rc == 0 && filtrar) {
+            double tf = util_agora();
+            filtros_aplicar(t->filtros, &aj, t->bruto, s->dados);
+            dt_filtro = util_agora() - tf;
+        }
 
         SDL_LockMutex(L->mtx);
         fonte_estatisticas(t->fonte, &t->est);
+        if (rc == 0 && filtrar) {
+            L->filtrados++;
+            L->soma_filtro_s += dt_filtro;
+        }
         if (rc == 0 && do_cache) {
             L->obtidos_cache++;
             L->soma_cache_s += dt;
@@ -303,8 +323,16 @@ Leitor *leitor_criar(const LeitorConfig *cfg, char *erro, size_t tam_erro)
             return NULL;
         }
     }
+    L->ajuste = ajuste_neutro();
     for (int i = 0; i < nt; i++) {
         L->trab[i].L = L;
+        L->trab[i].filtros = filtros_criar(VIDEO_LARGURA, VIDEO_ALTURA);
+        L->trab[i].bruto = malloc(VIDEO_TAM_QUADRO);
+        if (!L->trab[i].filtros || !L->trab[i].bruto) {
+            snprintf(erro, tam_erro, "sem memoria para os filtros");
+            leitor_destruir(L);
+            return NULL;
+        }
         L->trab[i].fonte = fonte_abrir(cfg->dados, cfg->raiz, cfg->busca,
                                        cfg->cache_nos_bytes, erro, tam_erro);
         if (!L->trab[i].fonte) {
@@ -341,6 +369,8 @@ void leitor_destruir(Leitor *L)
         if (L->trab[i].thread)
             SDL_WaitThread(L->trab[i].thread, NULL);
         fonte_fechar(L->trab[i].fonte);
+        filtros_destruir(L->trab[i].filtros);
+        free(L->trab[i].bruto);
     }
     for (int i = 0; L->slots && i < L->n_slots; i++)
         free(L->slots[i].dados);
@@ -426,6 +456,13 @@ bool leitor_obter(Leitor *L, int64_t ultima, int64_t alvo, uint8_t *destino,
     return true;
 }
 
+void leitor_definir_ajuste(Leitor *L, const AjusteImagem *a)
+{
+    SDL_LockMutex(L->mtx);
+    L->ajuste = *a;
+    SDL_UnlockMutex(L->mtx);
+}
+
 bool leitor_falhou(Leitor *L, char *msg, size_t tam)
 {
     SDL_LockMutex(L->mtx);
@@ -465,6 +502,8 @@ void leitor_estatisticas(Leitor *L, LeitorEstat *e)
     e->obtidos_arvore = L->obtidos_arvore;
     e->ms_cache = L->obtidos_cache ? 1e3 * L->soma_cache_s / (double)L->obtidos_cache : 0.0;
     e->ms_arvore = L->obtidos_arvore ? 1e3 * L->soma_arvore_s / (double)L->obtidos_arvore : 0.0;
+    e->filtrados = L->filtrados;
+    e->ms_filtro = L->filtrados ? 1e3 * L->soma_filtro_s / (double)L->filtrados : 0.0;
     for (int i = 0; i < L->n_trab; i++) {
         const FonteEstat *f = &L->trab[i].est;
         e->fonte.quadros_lidos += f->quadros_lidos;

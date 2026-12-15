@@ -71,6 +71,7 @@ typedef struct {
 
     bool capturar_janela;     /* F12: salvar a proxima imagem desenhada */
     bool mostrar_estat;       /* I: painel de estatisticas */
+    AjusteImagem ajuste;      /* filtro, brilho e contraste escolhidos */
     uint8_t *em_cache;        /* [total]: quadros no cache de quadros (para a barra) */
     AcaoRoteiro roteiro[MAX_ROTEIRO];
     int n_roteiro, prox_roteiro;
@@ -214,6 +215,8 @@ static int montar_estatisticas(Player *p, char linhas[][128])
                  acessos ? 100.0 * (double)h->acertos / (double)acessos : 0.0,
                  e.fonte.cache.nos_lidos_disco, (double)e.fonte.cache.bytes_lidos_disco / 1048576.0);
     }
+    if (e.filtrados)
+        snprintf(linhas[n++], 128, "FILTRO: %.1f MS POR QUADRO (NAS THREADS DE LEITURA)", e.ms_filtro);
     snprintf(linhas[n++], 128, "REPRODUCAO");
     snprintf(linhas[n++], 128, "  EXIBIDOS %" PRIu64 "  DESCARTADOS %" PRIu64 "  FPS %.1f  BUSCAS NA ARVORE %" PRIu64,
              r->exibidos, r->descartados, p->fps_medido, e.fonte.buscas);
@@ -252,12 +255,15 @@ static void desenhar_osd(Player *p)
         snprintf(ab, sizeof ab, "   A EM %ld (FALTA B)", r->marca_a + 1);
     else if (r->marca_b >= 0)
         snprintf(ab, sizeof ab, "   B EM %ld (FALTA A)", r->marca_b + 1);
-    snprintf(linha, sizeof linha, "%s / %s   QUADRO %ld/%ld   %s %gX%s%s%s",
+    char filtro[80] = "";
+    if (ajuste_ativo(&p->ajuste))
+        snprintf(filtro, sizeof filtro, "   FILTRO %s%s", filtro_nome(p->ajuste.tipo),
+                 p->ajuste.brilho || p->ajuste.contraste != 1.0 ? " +AJUSTE" : "");
+    snprintf(linha, sizeof linha, "%s / %s   QUADRO %ld/%ld   %s %gX%s%s%s%s",
              agora, total, r->quadro_atual + 1, r->total,
              r->direcao > 0 ? ">>" : "<<", repro_velocidade(r),
-             r->loop ? "   LOOP" : "", ab,
+             r->loop ? "   LOOP" : "", ab, filtro,
              r->no_fim ? "   [FIM]" : r->pausado ? "   [PAUSADO]" : "");
-
     SDL_Rect barra = hud_area_barra(VIDEO_LARGURA, VIDEO_ALTURA);
     int escala = 5;
     int y = barra.y - 40 - hud_altura_linha(escala);
@@ -265,6 +271,17 @@ static void desenhar_osd(Player *p)
                hud_largura_texto(linha, escala) + 40, hud_altura_linha(escala) + 16, 150);
     SDL_SetRenderDrawColor(p->renderer, 255, 255, 255, 255);
     hud_texto(p->renderer, barra.x, y, escala, linha);
+
+    /* Linha extra com os valores de brilho/contraste, acima da de estado. */
+    if (p->ajuste.brilho || p->ajuste.contraste != 1.0) {
+        char aj[64];
+        snprintf(aj, sizeof aj, "BRILHO %+d   CONTRASTE %.2f", p->ajuste.brilho, p->ajuste.contraste);
+        int ya = y - hud_altura_linha(escala) - 20;
+        hud_painel(p->renderer, barra.x - 20, ya - 16, hud_largura_texto(aj, escala) + 40,
+                   hud_altura_linha(escala) + 16, 150);
+        SDL_SetRenderDrawColor(p->renderer, 255, 255, 255, 255);
+        hud_texto(p->renderer, barra.x, ya, escala, aj);
+    }
 
     leitor_quadros_em_cache(p->leitor, p->em_cache, r->total);
     HudBarra b = {r->total, r->quadro_atual, r->marca_a, r->marca_b, p->em_cache};
@@ -450,6 +467,32 @@ static void pular_pelo_mouse(Player *p, int x, double agora)
     }
 }
 
+/* Teclas de filtro: 0 limpa tudo; 1-5 escolhem (ou desligam, se repetido);
+ * setas cima/baixo = brilho; PageUp/PageDown = contraste. O leitor recebe o
+ * ajuste novo e a sequencia recomeca no quadro atual para remonta-lo. */
+static void mudar_filtro(Player *p, SDL_Keycode k, double agora)
+{
+    AjusteImagem *a = &p->ajuste;
+    if (k == SDLK_0) {
+        *a = ajuste_neutro();
+    } else if (k >= SDLK_1 && k <= SDLK_5) {
+        TipoFiltro t = (TipoFiltro)(FILTRO_CINZA + (k - SDLK_1));
+        a->tipo = a->tipo == t ? FILTRO_NENHUM : t;
+    } else if (k == SDLK_UP && a->brilho < 128) {
+        a->brilho += 16;
+    } else if (k == SDLK_DOWN && a->brilho > -128) {
+        a->brilho -= 16;
+    } else if (k == SDLK_PAGEUP && a->contraste < 3.0) {
+        a->contraste += 0.25;
+    } else if (k == SDLK_PAGEDOWN && a->contraste > 0.25) {
+        a->contraste -= 0.25;
+    } else {
+        return;
+    }
+    leitor_definir_ajuste(p->leitor, a);
+    repro_recarregar(&p->repro, agora);
+}
+
 /* Trata um evento. Devolve false se o usuario pediu para sair. */
 static bool tratar_evento(Player *p, const SDL_Event *ev, bool *redesenhar)
 {
@@ -506,6 +549,10 @@ static bool tratar_evento(Player *p, const SDL_Event *ev, bool *redesenhar)
         case SDLK_a:      repro_marcar_a(r, agora); break;
         case SDLK_b:      repro_marcar_b(r, agora); break;
         case SDLK_x:      repro_limpar_ab(r, agora); break;
+        case SDLK_0: case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4: case SDLK_5:
+        case SDLK_UP: case SDLK_DOWN: case SDLK_PAGEUP: case SDLK_PAGEDOWN:
+            mudar_filtro(p, ev->key.keysym.sym, agora);
+            break;
         case SDLK_F12:    p->capturar_janela = true; break;
         case SDLK_i:
             p->mostrar_estat = !p->mostrar_estat;
@@ -569,6 +616,7 @@ int main(int argc, char **argv)
     memset(&p, 0, sizeof p);
     p.o = &o;
     p.osd = true;
+    p.ajuste = ajuste_neutro();
     if (o.roteiro && !ler_roteiro(&p, o.roteiro)) {
         fprintf(stderr, "Roteiro invalido: %s\n", o.roteiro);
         return 1;

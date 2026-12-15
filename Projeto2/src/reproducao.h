@@ -93,6 +93,10 @@ void repro_avancar_segundos(Reproducao *r, double segundos, double agora);
 /** Quadro a quadro: pausa (se preciso) e anda "delta" quadros. */
 void repro_passo_quadro(Reproducao *r, int delta, double agora);
 
+/** Recomeca no quadro atual com as mesmas escolhas (usado quando o
+ *  processamento da imagem muda, ex.: filtro, para remontar o quadro). */
+void repro_recarregar(Reproducao *r, double agora);
+
 /** Inverte a direcao (tocar de tras para frente). */
 void repro_inverter(Reproducao *r, double agora);
 

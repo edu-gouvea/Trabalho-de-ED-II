@@ -14,6 +14,11 @@
  * em ~3 ms, em vez de ~40-90 ms de buscas na arvore. O cache e
  * compartilhado pelas trabalhadoras e protegido por um mutex proprio.
  *
+ * FILTROS: tambem sao aplicados pelas trabalhadoras, depois de obter o
+ * quadro (o cache guarda sempre o quadro original). Assim o custo do filtro
+ * (ate ~24 ms no desfoque) e dividido entre as threads, em paralelo, e nao
+ * pesa na thread que desenha.
+ *
  * Cada trabalhadora tem sua propria FonteVideo (proprio FILE* e proprio cache
  * de nos), entao as buscas na arvore nunca disputam trava entre si. Com o
  * arquivo maior que a RAM, o gargalo e o disco, e varias leituras
@@ -32,6 +37,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "filtros.h"
 #include "fonte_video.h"
 #include "reproducao.h"
 
@@ -62,6 +68,8 @@ typedef struct {
     uint64_t obtidos_arvore;  /**< quadros montados com buscas na arvore */
     double ms_cache;          /**< tempo medio para obter um quadro do cache */
     double ms_arvore;         /**< tempo medio para montar um quadro pela arvore */
+    uint64_t filtrados;       /**< quadros que passaram por filtro */
+    double ms_filtro;         /**< tempo medio do filtro por quadro */
 } LeitorEstat;
 
 /**
@@ -107,6 +115,10 @@ bool leitor_obter(Leitor *L, int64_t ultima, int64_t alvo, uint8_t *destino,
  *        Nao altera a ordem LRU. O(total).
  */
 void leitor_quadros_em_cache(Leitor *L, uint8_t *marcas, long total);
+
+/** Define o filtro/ajuste aplicado aos proximos quadros montados. Para que
+ *  os quadros ja na fila tambem mudem, reinicie a sequencia em seguida. */
+void leitor_definir_ajuste(Leitor *L, const AjusteImagem *a);
 
 /** true se alguma trabalhadora falhou; copia a mensagem. */
 bool leitor_falhou(Leitor *L, char *msg, size_t tam);

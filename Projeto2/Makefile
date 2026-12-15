@@ -36,7 +36,8 @@ BIN   = bin
 OBJ_BPLUS = $(BUILD)/bmais.o $(BUILD)/pilha.o
 OBJ_UTIL  = $(BUILD)/util.o
 OBJ_FONTE = $(BUILD)/fonte_video.o $(BUILD)/cache_hash.o $(OBJ_BPLUS) $(OBJ_UTIL)
-OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o $(BUILD)/reproducao.o $(OBJ_FONTE)
+OBJ_PLAYER = $(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o $(BUILD)/reproducao.o \
+             $(BUILD)/filtros.o $(OBJ_FONTE)
 
 .PHONY: all recuperar player medir debug clean
 
@@ -59,6 +60,12 @@ $(BIN)/player: $(OBJ_PLAYER) | $(BIN)
 
 # Arquivos que incluem SDL precisam das flags dele.
 $(BUILD)/player.o $(BUILD)/leitor.o $(BUILD)/hud.o: CPPFLAGS += $(SDL_CFLAGS)
+
+# Os filtros percorrem 12 MB por quadro em lacos simples: com -O3 o GCC
+# vetoriza esses lacos (SIMD) e o Sobel cai de ~31 para ~7-10 ms.
+ifneq ($(MODO),debug)
+$(BUILD)/filtros.o: CFLAGS += -O3
+endif
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<

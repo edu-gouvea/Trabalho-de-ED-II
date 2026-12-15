@@ -172,6 +172,12 @@ void repro_passo_quadro(Reproducao *r, int delta, double agora)
     repro_ir_para(r, quadro_referencia(r) + delta, agora);
 }
 
+void repro_recarregar(Reproducao *r, double agora)
+{
+    (void)agora;
+    recomecar(r, quadro_referencia(r));
+}
+
 void repro_inverter(Reproducao *r, double agora)
 {
     (void)agora;
