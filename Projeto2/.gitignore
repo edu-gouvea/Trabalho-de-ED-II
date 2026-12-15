@@ -1,0 +1,15 @@
+# Binarios e objetos
+bin/
+build/
+*.o
+*.d
+*.exe
+
+# Saidas geradas (videos recuperados, capturas, trechos exportados)
+saida/
+*.yuv
+*.dat
+
+# Material fornecido pelo professor (arquivo.dat de 7,6 GB e video de exemplo).
+# A arvore B+ usada esta copiada, com alteracoes documentadas, em src/bplus/.
+arquivos/
