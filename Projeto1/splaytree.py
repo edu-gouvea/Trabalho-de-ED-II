@@ -1,4 +1,4 @@
-from models import Pokemon
+from Projeto1.models import Pokemon
 
 class Node:
     def __init__(self, key, pokemon: Pokemon):

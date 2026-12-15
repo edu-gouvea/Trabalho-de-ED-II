@@ -3,9 +3,9 @@ import os
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from models import Pokemon
-from skiplist import SkipList
-from splaytree import SplayTree
+from Projeto1.models import Pokemon
+from Projeto1.skiplist import SkipList
+from Projeto1.splaytree import SplayTree
 
 app = FastAPI()
 
