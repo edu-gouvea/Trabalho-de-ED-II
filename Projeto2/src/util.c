@@ -71,6 +71,24 @@ bool util_criar_diretorio_pai(const char *caminho)
     return false;
 }
 
+unsigned long long util_memoria_disponivel(void)
+{
+#ifdef __linux__
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f)
+        return 0;
+    char linha[256];
+    unsigned long long kb = 0;
+    while (fgets(linha, sizeof linha, f))
+        if (sscanf(linha, "MemAvailable: %llu kB", &kb) == 1)
+            break;
+    fclose(f);
+    return kb * 1024ULL;
+#else
+    return 0;
+#endif
+}
+
 bool util_mesmo_arquivo(const char *a, const char *b)
 {
 #ifdef _WIN32

@@ -40,6 +40,7 @@ typedef struct {
     FonteBusca busca;
     int trabalhadoras;
     size_t cache_mb;
+    double cache_quadros_mb; /* cache de quadros (hash LRU); 0 desliga */
     double fps;
     double duracao;          /* > 0: encerra sozinho apos N segundos (testes) */
     const char *roteiro;     /* acoes automaticas "t:tecla;t:clique@frac" (testes e demo) */
@@ -69,6 +70,8 @@ typedef struct {
     long quadro_arraste;      /* ultimo quadro pedido pelo mouse */
 
     bool capturar_janela;     /* F12: salvar a proxima imagem desenhada */
+    bool mostrar_estat;       /* I: painel de estatisticas */
+    uint8_t *em_cache;        /* [total]: quadros no cache de quadros (para a barra) */
     AcaoRoteiro roteiro[MAX_ROTEIRO];
     int n_roteiro, prox_roteiro;
 
@@ -99,6 +102,7 @@ static void uso(const char *p)
             "  -r, --raiz ARQ         raiz da arvore (padrao arquivos/raizABM.dat)\n"
             "  -t, --trabalhadoras N  threads de leitura (padrao 3)\n"
             "      --cache-mb MB      cache de nos por thread (padrao 32)\n"
+            "      --cache-quadros-mb MB  cache de quadros, hash LRU (padrao 373 = 30 quadros; 0 desliga)\n"
             "      --busca-original   usa bmais_buscar sem cache (lento; para comparar)\n"
             "      --fps F            taxa de reproducao (padrao 30)\n"
             "      --duracao S        fecha sozinho apos S segundos (testes)\n"
@@ -120,7 +124,7 @@ static bool ler_num(const char *s, double *v)
 static int ler_opcoes(int argc, char **argv, Opcoes *o)
 {
     *o = (Opcoes){"arquivos/arquivo.dat", "arquivos/raizABM.dat", FONTE_BUSCA_CACHE, 3, 32,
-                  VIDEO_FPS, 0, NULL};
+                  373, VIDEO_FPS, 0, NULL};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         double x;
@@ -140,6 +144,8 @@ static int ler_opcoes(int argc, char **argv, Opcoes *o)
         else if ((!strcmp(a, "-t") || !strcmp(a, "--trabalhadoras")) && ler_num(v, &x) && x <= 8)
             o->trabalhadoras = (int)x;
         else if (!strcmp(a, "--cache-mb") && ler_num(v, &x)) o->cache_mb = (size_t)x;
+        else if (!strcmp(a, "--cache-quadros-mb") && (!strcmp(v, "0") || ler_num(v, &x)))
+            o->cache_quadros_mb = strcmp(v, "0") ? x : 0;
         else if (!strcmp(a, "--fps") && ler_num(v, &x) && x <= 240) o->fps = x;
         else if (!strcmp(a, "--duracao") && ler_num(v, &x)) o->duracao = x;
         else if (!strcmp(a, "--roteiro")) o->roteiro = v;
@@ -169,6 +175,70 @@ static bool enviar_textura(Player *p, const uint8_t *yuv)
     return true;
 }
 
+/* Monta as linhas do painel de estatisticas (tecla I). As mesmas linhas
+ * vao para a tela e para o terminal. Texto sem acentos: a fonte 5x7 so tem
+ * ASCII. */
+#define MAX_LINHAS_ESTAT 16
+static int montar_estatisticas(Player *p, char linhas[][128])
+{
+    LeitorEstat e;
+    leitor_estatisticas(p->leitor, &e);
+    const Reproducao *r = &p->repro;
+    int n = 0;
+
+    snprintf(linhas[n++], 128, "ESTATISTICAS  (I fecha)");
+    if (e.tem_cache_quadros) {
+        const CacheEstatisticas *h = &e.quadros;
+        uint64_t acessos = h->acertos + h->faltas;
+        snprintf(linhas[n++], 128, "CACHE DE QUADROS (HASH + LRU, CHAVE = NUMERO DO QUADRO)");
+        snprintf(linhas[n++], 128, "  ACERTOS %" PRIu64 "  FALTAS %" PRIu64 "  TAXA DE ACERTO %.1f%%",
+                 h->acertos, h->faltas, acessos ? 100.0 * (double)h->acertos / (double)acessos : 0.0);
+        snprintf(linhas[n++], 128, "  OCUPACAO %zu QUADROS (%.0f DE %.0f MB)  EXPULSOES LRU %" PRIu64,
+                 h->entradas, (double)h->bytes_usados / 1048576.0,
+                 (double)h->capacidade_bytes / 1048576.0, h->remocoes_lru);
+        snprintf(linhas[n++], 128, "  BALDES %zu  FATOR DE CARGA %.2f  MAIOR CADEIA %zu",
+                 h->baldes, h->baldes ? (double)h->entradas / (double)h->baldes : 0.0, h->maior_cadeia);
+        snprintf(linhas[n++], 128, "  COLISOES %" PRIu64 "  REDIMENSIONAMENTOS %" PRIu64,
+                 h->colisoes, h->redimensionamentos);
+    } else {
+        snprintf(linhas[n++], 128, "CACHE DE QUADROS DESLIGADO (--cache-quadros-mb 0)");
+    }
+    snprintf(linhas[n++], 128, "TEMPO PARA OBTER UM QUADRO");
+    snprintf(linhas[n++], 128, "  DO CACHE: %.1f MS (%" PRIu64 " VEZES)   PELA ARVORE: %.1f MS (%" PRIu64 " VEZES)",
+             e.ms_cache, e.obtidos_cache, e.ms_arvore, e.obtidos_arvore);
+    if (e.fonte.tem_cache) {
+        const CacheEstatisticas *h = &e.fonte.cache.hash;
+        uint64_t acessos = h->acertos + h->faltas;
+        snprintf(linhas[n++], 128, "CACHE DE NOS DA ARVORE (HASH + LRU, %d THREADS)", p->o->trabalhadoras);
+        snprintf(linhas[n++], 128, "  ACERTO %.2f%%  NOS LIDOS DO DISCO %" PRIu64 " (%.0f MB)",
+                 acessos ? 100.0 * (double)h->acertos / (double)acessos : 0.0,
+                 e.fonte.cache.nos_lidos_disco, (double)e.fonte.cache.bytes_lidos_disco / 1048576.0);
+    }
+    snprintf(linhas[n++], 128, "REPRODUCAO");
+    snprintf(linhas[n++], 128, "  EXIBIDOS %" PRIu64 "  DESCARTADOS %" PRIu64 "  FPS %.1f  BUSCAS NA ARVORE %" PRIu64,
+             r->exibidos, r->descartados, p->fps_medido, e.fonte.buscas);
+    return n;
+}
+
+static void imprimir_estatisticas(Player *p)
+{
+    char linhas[MAX_LINHAS_ESTAT][128];
+    int n = montar_estatisticas(p, linhas);
+    printf("\n");
+    for (int i = 0; i < n; i++)
+        printf("%s\n", linhas[i]);
+}
+
+static void desenhar_estatisticas(Player *p)
+{
+    char linhas[MAX_LINHAS_ESTAT][128];
+    const char *ptr[MAX_LINHAS_ESTAT];
+    int n = montar_estatisticas(p, linhas);
+    for (int i = 0; i < n; i++)
+        ptr[i] = linhas[i];
+    hud_caixa_texto(p->renderer, 60, 60, 5, ptr, n);
+}
+
 static void desenhar_osd(Player *p)
 {
     const Reproducao *r = &p->repro;
@@ -187,7 +257,8 @@ static void desenhar_osd(Player *p)
     SDL_SetRenderDrawColor(p->renderer, 255, 255, 255, 255);
     hud_texto(p->renderer, barra.x, y, escala, linha);
 
-    HudBarra b = {r->total, r->quadro_atual, -1, -1, NULL};
+    leitor_quadros_em_cache(p->leitor, p->em_cache, r->total);
+    HudBarra b = {r->total, r->quadro_atual, -1, -1, p->em_cache};
     hud_desenhar_barra(p->renderer, &b, barra);
 }
 
@@ -203,6 +274,8 @@ static void desenhar(Player *p)
         SDL_RenderCopy(p->renderer, p->textura, NULL, NULL);
     if (p->osd)
         desenhar_osd(p);
+    if (p->mostrar_estat)
+        desenhar_estatisticas(p);
     if (p->capturar_janela) {
         salvar_janela(p);
         p->capturar_janela = false;
@@ -414,6 +487,11 @@ static bool tratar_evento(Player *p, const SDL_Event *ev, bool *redesenhar)
         case SDLK_END:    repro_ir_para(r, r->total - 1, agora); break;
         case SDLK_o:      p->osd = !p->osd; break;
         case SDLK_F12:    p->capturar_janela = true; break;
+        case SDLK_i:
+            p->mostrar_estat = !p->mostrar_estat;
+            if (p->mostrar_estat)
+                imprimir_estatisticas(p);
+            break;
         default: break;
         }
         break;
@@ -439,6 +517,11 @@ static void imprimir_resumo(Player *p, double segundos)
     printf("Montagem de quadro: media %.1f ms, maximo %.1f ms (%" PRIu64 " montados)\n",
            e.ms_medio, e.ms_maximo, e.montados);
     printf("Buscas na arvore  : %" PRIu64 "\n", e.fonte.buscas);
+    if (e.tem_cache_quadros) {
+        uint64_t n = e.quadros.acertos + e.quadros.faltas;
+        printf("Cache de quadros  : %.1f%% de acerto; obter quadro: %.1f ms do cache, %.1f ms pela arvore\n",
+               n ? 100.0 * (double)e.quadros.acertos / (double)n : 0.0, e.ms_cache, e.ms_arvore);
+    }
     if (e.fonte.tem_cache) {
         const CacheEstatisticas *h = &e.fonte.cache.hash;
         uint64_t n = h->acertos + h->faltas;
@@ -487,8 +570,22 @@ int main(int argc, char **argv)
         goto fim;
     }
 
+    /* Cache de quadros: respeita a memoria livre da maquina. O resto do
+     * player usa ~(slots + 2) quadros + caches de nos; se o cache pedido
+     * passar de metade da memoria disponivel, e reduzido. */
+    size_t cq_bytes = (size_t)(o.cache_quadros_mb * 1048576.0);
+    unsigned long long livre = util_memoria_disponivel();
+    if (livre > 0 && cq_bytes > livre / 2) {
+        size_t novo = (size_t)(livre / 2 / VIDEO_TAM_QUADRO) * (size_t)VIDEO_TAM_QUADRO;
+        fprintf(stderr, "Aviso: cache de quadros reduzido de %.0f para %.0f MB (memoria livre: %.0f MB).\n",
+                (double)cq_bytes / 1048576.0, (double)novo / 1048576.0, (double)livre / 1048576.0);
+        cq_bytes = novo;
+    }
+    printf("Cache de quadros: %.0f MB (%zu quadros)\n", (double)cq_bytes / 1048576.0,
+           cq_bytes / (size_t)VIDEO_TAM_QUADRO);
+
     LeitorConfig cfg = {o.dados, o.raiz, o.busca, o.cache_mb << 20, o.trabalhadoras,
-                        2 * o.trabalhadoras + 4, evento_pronto};
+                        2 * o.trabalhadoras + 4, cq_bytes, evento_pronto};
     char erro[256];
     p.leitor = leitor_criar(&cfg, erro, sizeof erro);
     if (!p.leitor) {
@@ -496,6 +593,11 @@ int main(int argc, char **argv)
         goto fim;
     }
     long total = leitor_total_quadros(p.leitor);
+    p.em_cache = calloc((size_t)total, 1);
+    if (!p.em_cache) {
+        fprintf(stderr, "Sem memoria.\n");
+        goto fim;
+    }
     printf("Video na arvore: %ld quadros (%.1f s a %.0f fps)\n", total, total / o.fps, o.fps);
     repro_iniciar(&p.repro, total, o.fps);
 
@@ -548,9 +650,13 @@ int main(int argc, char **argv)
             p.tem_quadro = true;
             redesenhar = true;
         }
+        static double ultimo_desenho = 0;
+        if (p.mostrar_estat && agora - ultimo_desenho > 0.5)
+            redesenhar = true;    /* estatisticas mudam mesmo sem quadro novo */
         if (redesenhar) {
             desenhar(&p);
             redesenhar = false;
+            ultimo_desenho = agora;
         }
 
         if (agora - ultimo_titulo >= 0.25) {
@@ -582,6 +688,7 @@ fim:
     if (p.renderer) SDL_DestroyRenderer(p.renderer);
     if (p.janela) SDL_DestroyWindow(p.janela);
     free(p.quadro);
+    free(p.em_cache);
     SDL_Quit();
     return ret;
 }

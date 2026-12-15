@@ -41,4 +41,12 @@ bool util_criar_diretorio_pai(const char *caminho);
  */
 bool util_mesmo_arquivo(const char *a, const char *b);
 
+/**
+ * @brief Memoria RAM disponivel para novos processos, em bytes (campo
+ *        MemAvailable de /proc/meminfo no Linux). Usada para nao criar um
+ *        cache maior do que a maquina aguenta.
+ * @return bytes disponiveis, ou 0 se nao for possivel saber (outros SOs).
+ */
+unsigned long long util_memoria_disponivel(void);
+
 #endif

@@ -7,6 +7,13 @@
  * proximos quadros numa fila circular de slots; a thread principal so copia
  * o quadro pronto quando chega a hora de exibi-lo.
  *
+ * CACHE DE QUADROS: antes de montar um quadro pela arvore, a trabalhadora
+ * consulta uma tabela hash com LRU (cache_hash.c) cuja chave e o numero do
+ * quadro e o valor e o quadro inteiro (12 MB). Retroceder, tocar ao
+ * contrario e repetir um trecho em loop reaproveitam quadros ja montados
+ * em ~3 ms, em vez de ~40-90 ms de buscas na arvore. O cache e
+ * compartilhado pelas trabalhadoras e protegido por um mutex proprio.
+ *
  * Cada trabalhadora tem sua propria FonteVideo (proprio FILE* e proprio cache
  * de nos), entao as buscas na arvore nunca disputam trava entre si. Com o
  * arquivo maior que a RAM, o gargalo e o disco, e varias leituras
@@ -37,6 +44,7 @@ typedef struct {
     size_t cache_nos_bytes;   /**< orcamento do cache de nos de CADA trabalhadora */
     int trabalhadoras;        /**< threads de leitura (1..8) */
     int slots;                /**< quadros na fila circular (>= trabalhadoras + 1) */
+    size_t cache_quadros_bytes; /**< orcamento do cache de quadros (0 = sem cache) */
     uint32_t evento_pronto;   /**< tipo de evento SDL enviado quando um quadro fica pronto (0 = nenhum) */
 } LeitorConfig;
 
@@ -47,6 +55,13 @@ typedef struct {
     double ms_medio;          /**< tempo medio para montar um quadro (por thread) */
     double ms_maximo;
     FonteEstat fonte;         /**< soma das estatisticas das fontes das trabalhadoras */
+
+    bool tem_cache_quadros;
+    CacheEstatisticas quadros;/**< tabela hash do cache de quadros */
+    uint64_t obtidos_cache;   /**< quadros entregues pelo cache de quadros */
+    uint64_t obtidos_arvore;  /**< quadros montados com buscas na arvore */
+    double ms_cache;          /**< tempo medio para obter um quadro do cache */
+    double ms_arvore;         /**< tempo medio para montar um quadro pela arvore */
 } LeitorEstat;
 
 /**
@@ -85,6 +100,13 @@ void leitor_definir_alvo(Leitor *L, int64_t alvo, double posicoes_por_segundo);
  */
 bool leitor_obter(Leitor *L, int64_t ultima, int64_t alvo, uint8_t *destino,
                   long *quadro, int64_t *posicao);
+
+/**
+ * @brief Marca quais quadros estao no cache de quadros (para desenhar na
+ *        barra de progresso). marcas[q] = 1 se o quadro q esta no cache.
+ *        Nao altera a ordem LRU. O(total).
+ */
+void leitor_quadros_em_cache(Leitor *L, uint8_t *marcas, long total);
 
 /** true se alguma trabalhadora falhou; copia a mensagem. */
 bool leitor_falhou(Leitor *L, char *msg, size_t tam);

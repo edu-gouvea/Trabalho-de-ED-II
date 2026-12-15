@@ -38,6 +38,11 @@ typedef struct {
     uint8_t *dados;              /* VIDEO_TAM_QUADRO bytes */
 } Slot;
 
+/* Buffers de quadro expulsos do cache ficam guardados para reuso: alocar e
+ * liberar 12 MB a cada expulsao custaria chamadas ao sistema e ~3000 faltas
+ * de pagina por quadro. */
+#define POOL_MAX 4
+
 typedef struct {
     struct Leitor *L;
     FonteVideo *fonte;           /* exclusiva desta thread */
@@ -71,7 +76,76 @@ struct Leitor {
 
     uint64_t montados, pulados, descartados;
     double soma_s, max_s;
+
+    /* Cache de quadros: hash LRU (chave = numero do quadro), com mutex
+     * proprio para nao bloquear a fila durante as copias de 12 MB. */
+    SDL_mutex *cq_mtx;
+    CacheHash *cq;
+    uint8_t *pool[POOL_MAX];
+    int n_pool;
+    bool destruindo;          /* em leitor_destruir: devolver_buffer so libera */
+    uint64_t obtidos_cache, obtidos_arvore;
+    double soma_cache_s, soma_arvore_s;
 };
+
+/* ---- Cache de quadros ---- */
+
+/* Chamada pela tabela hash ao expulsar um quadro (com cq_mtx travado). */
+static void devolver_buffer(void *valor, void *ctx)
+{
+    Leitor *L = ctx;
+    if (!L->destruindo && L->n_pool < POOL_MAX)
+        L->pool[L->n_pool++] = valor;
+    else
+        free(valor);
+}
+
+/* Copia o quadro do cache para "destino", se estiver la. A copia e feita
+ * com a trava: sem ela, outra thread poderia expulsar (e reaproveitar) o
+ * buffer no meio da copia. */
+static bool cache_quadros_copiar(Leitor *L, long quadro, uint8_t *destino)
+{
+    if (!L->cq)
+        return false;
+    SDL_LockMutex(L->cq_mtx);
+    uint8_t *b = cache_obter(L->cq, (uint64_t)quadro);
+    if (b)
+        memcpy(destino, b, VIDEO_TAM_QUADRO);
+    SDL_UnlockMutex(L->cq_mtx);
+    return b != NULL;
+}
+
+/* Guarda uma copia do quadro recem-montado. A copia para o buffer novo e
+ * feita sem trava (o buffer ainda e so desta thread); so a insercao na
+ * hash, que pode expulsar o quadro menos recente, e protegida. */
+static void cache_quadros_guardar(Leitor *L, long quadro, const uint8_t *origem)
+{
+    if (!L->cq)
+        return;
+    SDL_LockMutex(L->cq_mtx);
+    uint8_t *b = L->n_pool > 0 ? L->pool[--L->n_pool] : NULL;
+    SDL_UnlockMutex(L->cq_mtx);
+    if (!b && !(b = malloc(VIDEO_TAM_QUADRO)))
+        return;   /* sem memoria: simplesmente nao guarda */
+    memcpy(b, origem, VIDEO_TAM_QUADRO);
+
+    SDL_LockMutex(L->cq_mtx);
+    if (!cache_inserir(L->cq, (uint64_t)quadro, b, VIDEO_TAM_QUADRO))
+        devolver_buffer(b, L);
+    SDL_UnlockMutex(L->cq_mtx);
+}
+
+void leitor_quadros_em_cache(Leitor *L, uint8_t *marcas, long total)
+{
+    if (!L->cq) {
+        memset(marcas, 0, (size_t)total);
+        return;
+    }
+    SDL_LockMutex(L->cq_mtx);
+    for (long q = 0; q < total; q++)
+        marcas[q] = cache_contem(L->cq, (uint64_t)q);
+    SDL_UnlockMutex(L->cq_mtx);
+}
 
 long leitor_total_quadros(const Leitor *L) { return L->total; }
 
@@ -135,13 +209,27 @@ static int trabalhar(void *arg)
         s->quadro = quadro;
         SDL_UnlockMutex(L->mtx);
 
-        /* Parte lenta, sem trava: 12.150 buscas na arvore. */
+        /* Parte lenta, sem a trava da fila: primeiro o cache de quadros;
+         * se nao estiver la, 12.150 buscas na arvore (e guarda no cache). */
         double t0 = util_agora();
-        int rc = ler_quadro(t->fonte, quadro, s->dados);
+        int rc = 0;
+        bool do_cache = cache_quadros_copiar(L, quadro, s->dados);
+        if (!do_cache) {
+            rc = ler_quadro(t->fonte, quadro, s->dados);
+            if (rc == 0)
+                cache_quadros_guardar(L, quadro, s->dados);
+        }
         double dt = util_agora() - t0;
 
         SDL_LockMutex(L->mtx);
         fonte_estatisticas(t->fonte, &t->est);
+        if (rc == 0 && do_cache) {
+            L->obtidos_cache++;
+            L->soma_cache_s += dt;
+        } else if (rc == 0) {
+            L->obtidos_arvore++;
+            L->soma_arvore_s += dt;
+        }
         if (rc != 0) {
             L->falhou = true;
             snprintf(L->msg, sizeof L->msg, "quadro %ld: %s", quadro, fonte_erro(t->fonte));
@@ -194,6 +282,18 @@ Leitor *leitor_criar(const LeitorConfig *cfg, char *erro, size_t tam_erro)
         leitor_destruir(L);
         return NULL;
     }
+    if (cfg->cache_quadros_bytes >= (size_t)VIDEO_TAM_QUADRO) {
+        /* 16 baldes iniciais de proposito: com 30 quadros a tabela se
+         * redimensiona duas vezes (16 -> 32 -> 64), o que aparece nas
+         * estatisticas e ilustra o fator de carga. */
+        L->cq_mtx = SDL_CreateMutex();
+        L->cq = cache_criar(cfg->cache_quadros_bytes, 16, devolver_buffer, L);
+        if (!L->cq_mtx || !L->cq) {
+            snprintf(erro, tam_erro, "falha ao criar o cache de quadros");
+            leitor_destruir(L);
+            return NULL;
+        }
+    }
     for (int i = 0; i < ns; i++) {
         L->slots[i].dados = malloc(VIDEO_TAM_QUADRO);
         if (!L->slots[i].dados) {
@@ -244,6 +344,13 @@ void leitor_destruir(Leitor *L)
     }
     for (int i = 0; L->slots && i < L->n_slots; i++)
         free(L->slots[i].dados);
+    if (L->cq) {
+        L->destruindo = true;          /* quadros do cache sao liberados, nao vao ao pool */
+        cache_destruir(L->cq);
+    }
+    for (int i = 0; i < L->n_pool; i++)
+        free(L->pool[i]);
+    if (L->cq_mtx) SDL_DestroyMutex(L->cq_mtx);
     free(L->slots);
     free(L->trab);
     if (L->cond) SDL_DestroyCond(L->cond);
@@ -354,6 +461,10 @@ void leitor_estatisticas(Leitor *L, LeitorEstat *e)
     e->descartados = L->descartados;
     e->ms_medio = L->montados ? 1e3 * L->soma_s / (double)L->montados : 0.0;
     e->ms_maximo = 1e3 * L->max_s;
+    e->obtidos_cache = L->obtidos_cache;
+    e->obtidos_arvore = L->obtidos_arvore;
+    e->ms_cache = L->obtidos_cache ? 1e3 * L->soma_cache_s / (double)L->obtidos_cache : 0.0;
+    e->ms_arvore = L->obtidos_arvore ? 1e3 * L->soma_arvore_s / (double)L->obtidos_arvore : 0.0;
     for (int i = 0; i < L->n_trab; i++) {
         const FonteEstat *f = &L->trab[i].est;
         e->fonte.quadros_lidos += f->quadros_lidos;
@@ -365,4 +476,11 @@ void leitor_estatisticas(Leitor *L, LeitorEstat *e)
         somar_hash(&e->fonte.cache.hash, &f->cache.hash);
     }
     SDL_UnlockMutex(L->mtx);
+
+    if (L->cq) {
+        SDL_LockMutex(L->cq_mtx);
+        cache_estatisticas(L->cq, &e->quadros);
+        SDL_UnlockMutex(L->cq_mtx);
+        e->tem_cache_quadros = true;
+    }
 }

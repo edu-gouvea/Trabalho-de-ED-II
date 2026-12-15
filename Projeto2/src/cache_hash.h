@@ -80,6 +80,10 @@ void *cache_obter(CacheHash *c, uint64_t chave);
  */
 bool cache_inserir(CacheHash *c, uint64_t chave, void *valor, size_t tamanho);
 
+/** true se a chave esta no cache. NAO conta como uso (nao mexe na ordem
+ *  LRU nem nas estatisticas): serve para desenhar o conteudo do cache. O(1). */
+bool cache_contem(const CacheHash *c, uint64_t chave);
+
 /** Remove todas as entradas, mantendo estatisticas acumuladas. O(n). */
 void cache_limpar(CacheHash *c);
 

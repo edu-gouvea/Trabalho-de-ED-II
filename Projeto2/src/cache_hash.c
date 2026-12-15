@@ -172,6 +172,11 @@ static Entrada *procurar(const CacheHash *c, uint64_t chave)
     return e;
 }
 
+bool cache_contem(const CacheHash *c, uint64_t chave)
+{
+    return procurar(c, chave) != NULL;
+}
+
 void *cache_obter(CacheHash *c, uint64_t chave)
 {
     Entrada *e = procurar(c, chave);
