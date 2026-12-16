@@ -118,8 +118,7 @@ Para o front-end, abra o `Projeto1/index.html` no navegador (ou sirva a pasta, p
 
 ## Projeto 2 — Recuperação de vídeo em árvore B+
 
-Pasta [`Projeto2/`](Projeto2/). Documentação completa em [`Projeto2/README.md`](Projeto2/README.md), estudo
-aprofundado em [`Projeto2/docs/GUIA_DE_ESTUDO.md`](Projeto2/docs/GUIA_DE_ESTUDO.md) e texto de entrega em
+Pasta [`Projeto2/`](Projeto2/). Documentação completa em [`Projeto2/README.md`](Projeto2/README.md) e texto de entrega em
 [`Projeto2/docs/DESCRICAO.md`](Projeto2/docs/DESCRICAO.md).
 
 O arquivo fornecido (`arquivo.dat`, 7,6 GB) é uma **árvore B+ serializada em disco** cujas folhas guardam, em blocos de
