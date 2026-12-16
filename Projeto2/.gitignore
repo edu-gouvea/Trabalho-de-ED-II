@@ -13,3 +13,6 @@ saida/
 # Material fornecido pelo professor (arquivo.dat de 7,6 GB e video de exemplo).
 # A arvore B+ usada esta copiada, com alteracoes documentadas, em src/bplus/.
 arquivos/
+
+GUIA_DE_ESTUDO.md
+ROTEIRO_VIDEO.md
