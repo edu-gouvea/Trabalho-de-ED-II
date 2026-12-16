@@ -9,7 +9,7 @@ cujas folhas guardam, em blocos de 1024 bytes (chaves 0, 1, 2, …), um vídeo y
 | 2 — Player lendo da árvore (8,0) | `bin/player` | ✅ concluída |
 | 3 — Funcionalidades extras e hash (10,0) | `bin/player`, `bin/exportar` | ✅ concluída |
 
-O estudo completo do projeto está em [`docs/GUIA_DE_ESTUDO.md`](docs/GUIA_DE_ESTUDO.md), e o texto de descrição pedido na entrega, em [`docs/DESCRICAO.md`](docs/DESCRICAO.md).
+O texto de descrição pedido na entrega, em [`docs/DESCRICAO.md`](docs/DESCRICAO.md).
 
 ## Arquivos de entrada
 
